@@ -1,0 +1,436 @@
+// vcjson.nv — the JSON the jCard form needs, and no more.
+//
+// RFC 7095 uses arrays, objects, strings, numbers and the constants
+// `true`, `false` and `null`, and nothing else. Reading them takes a
+// hundred lines, and writing a package that did a vCard round trip
+// through a dependency a device build would have to resolve costs more
+// than that, so the reader is here.
+//
+// THE TREE IS A TABLE. A recursive value type holding lists of itself
+// is more machinery than a document that is read once and walked needs,
+// so a parsed document is five parallel lists indexed by node number:
+// the kind, the text, the key the node sits under in its object, and the
+// numbers of its children. Node 0 is the root. A string's text is
+// decoded, and a number's text is the digits as written, so an integer
+// stays an integer and `1.0` stays `1.0`.
+//
+// THE READER IS STRICT. It accepts RFC 8259 and nothing looser: no
+// trailing comma, no comment, no single quote, no leading zero, no raw
+// control character in a string, and nothing after the value. Nesting is
+// limited to 64 levels so that hostile input cannot exhaust the stack.
+
+use vcerror
+
+// The kind of a `null` node.
+pub const JSON_NULL = 0
+
+// The kind of a `true` or `false` node.
+pub const JSON_BOOL = 1
+
+// The kind of a number node.
+pub const JSON_NUMBER = 2
+
+// The kind of a string node.
+pub const JSON_STRING = 3
+
+// The kind of an array node.
+pub const JSON_ARRAY = 4
+
+// The kind of an object node.
+pub const JSON_OBJECT = 5
+
+// A parsed document: node `i` has kind `kinds[i]`, text `texts[i]`
+// (decoded for a string, the digits for a number, `true` or `false` for a
+// boolean), the key `names[i]` it sits under when its parent is an
+// object, and the children `kids[i]`. The root is node 0.
+pub struct JsonDoc
+    kinds: [Int]
+    texts: [Str]
+    names: [Str]
+    kids: [[Int]]
+
+struct Parser
+    text: Str
+    var pos: Int
+    var kinds: [Int]
+    var texts: [Str]
+    var names: [Str]
+    var kids: [[Int]]
+    var err: Int
+    var why: Str
+
+fn fail(var p: Parser, why: Str) -> Int
+    if p.err < 0
+        p.err = p.pos
+        p.why = why
+    -1
+
+fn peek(p: Parser) -> Int
+    str.byte_at_or(p.text, p.pos, -1)
+
+fn skip_ws(var p: Parser)
+    var go = true
+    while go
+        let b = peek(p)
+        if b == 32 or b == 9 or b == 10 or b == 13
+            p.pos += 1
+        else
+            go = false
+
+fn add(var p: Parser, kind: Int, text: Str, name: Str) -> Int
+    list.push(p.kinds, kind)
+    list.push(p.texts, text)
+    list.push(p.names, name)
+    list.push(p.kids, [])
+    list.len(p.kinds) - 1
+
+fn hex4(var p: Parser) -> Int
+    var v = 0
+    for _ in 0..4
+        let b = peek(p)
+        var d = -1
+        if b >= '0' and b <= '9'
+            d = b - '0'
+        elif b >= 'a' and b <= 'f'
+            d = b - 'a' + 10
+        elif b >= 'A' and b <= 'F'
+            d = b - 'A' + 10
+        if d < 0
+            return fail(var p, "\\u needs four hexadecimal digits")
+        v = v * 16 + d
+        p.pos += 1
+    v
+
+// A string literal's decoded text, or "" with `p.err` set.
+fn read_string(var p: Parser) -> Str
+    p.pos += 1
+    var parts: [Str] = []
+    var go = true
+    while go
+        let b = peek(p)
+        if b < 0
+            fail(var p, "a string is never closed")
+            return ""
+        if b == '"'
+            p.pos += 1
+            go = false
+        elif b < 32
+            fail(var p, "a control character in a string must be escaped")
+            return ""
+        elif b == '\\'
+            p.pos += 1
+            let e = peek(p)
+            p.pos += 1
+            if e == 'n'
+                list.push(parts, "\n")
+            elif e == 't'
+                list.push(parts, "\t")
+            elif e == 'r'
+                list.push(parts, "\r")
+            elif e == 'b'
+                list.push(parts, "\b")
+            elif e == 'f'
+                list.push(parts, "\f")
+            elif e == '"' or e == '\\' or e == '/'
+                list.push(parts, str.from_byte(e))
+            elif e == 'u'
+                var cp = hex4(var p)
+                if p.err >= 0
+                    return ""
+                if cp >= 55296 and cp <= 56319
+                    if peek(p) == '\\' and str.byte_at_or(p.text, p.pos + 1, -1) == 'u'
+                        p.pos += 2
+                        let low = hex4(var p)
+                        if p.err >= 0
+                            return ""
+                        if low < 56320 or low > 57343
+                            fail(var p, "a high surrogate must be followed by a low one")
+                            return ""
+                        cp = 65536 + (cp - 55296) * 1024 + (low - 56320)
+                    else
+                        fail(var p, "a lone surrogate")
+                        return ""
+                elif cp >= 56320 and cp <= 57343
+                    fail(var p, "a lone surrogate")
+                    return ""
+                list.push(parts, str.from_char(cp))
+            else
+                fail(var p, "an unknown escape")
+                return ""
+        else
+            list.push(parts, str.from_byte(b))
+            p.pos += 1
+    str.join(parts, "")
+
+fn is_digit(b: Int) -> Bool
+    b >= '0' and b <= '9'
+
+fn digits(var p: Parser) -> Int
+    var n = 0
+    while is_digit(peek(p))
+        p.pos += 1
+        n += 1
+    n
+
+// A number literal's text (RFC 8259 section 6), or "" with `p.err` set.
+fn read_number(var p: Parser) -> Str
+    let start = p.pos
+    if peek(p) == '-'
+        p.pos += 1
+    if peek(p) == '0'
+        p.pos += 1
+    elif digits(var p) == 0
+        fail(var p, "a number needs digits")
+        return ""
+    if peek(p) == '.'
+        p.pos += 1
+        if digits(var p) == 0
+            fail(var p, "a fraction needs digits")
+            return ""
+    if peek(p) == 'e' or peek(p) == 'E'
+        p.pos += 1
+        if peek(p) == '+' or peek(p) == '-'
+            p.pos += 1
+        if digits(var p) == 0
+            fail(var p, "an exponent needs digits")
+            return ""
+    str.slice(p.text, start, p.pos)
+
+fn literal(var p: Parser, word: Str, kind: Int, text: Str, name: Str) -> Int
+    if str.slice(p.text, p.pos, p.pos + str.len(word)) != word
+        return fail(var p, "unexpected text")
+    p.pos += str.len(word)
+    add(var p, kind, text, name)
+
+fn read_value(var p: Parser, name: Str, depth: Int) -> Int
+    if depth > 64
+        return fail(var p, "nesting is deeper than 64 levels")
+    skip_ws(var p)
+    let b = peek(p)
+    if b == '"'
+        let s = read_string(var p)
+        if p.err >= 0
+            return -1
+        return add(var p, JSON_STRING, s, name)
+    if b == '['
+        return read_array(var p, name, depth)
+    if b == '{'
+        return read_object(var p, name, depth)
+    if b == 't'
+        return literal(var p, "true", JSON_BOOL, "true", name)
+    if b == 'f'
+        return literal(var p, "false", JSON_BOOL, "false", name)
+    if b == 'n'
+        return literal(var p, "null", JSON_NULL, "", name)
+    if b == '-' or is_digit(b)
+        let n = read_number(var p)
+        if p.err >= 0
+            return -1
+        return add(var p, JSON_NUMBER, n, name)
+    fail(var p, "a value was expected")
+
+fn read_array(var p: Parser, name: Str, depth: Int) -> Int
+    p.pos += 1
+    let me = add(var p, JSON_ARRAY, "", name)
+    var items: [Int] = []
+    skip_ws(var p)
+    if peek(p) == ']'
+        p.pos += 1
+        return me
+    var out = -1
+    var go = true
+    while go
+        let item = read_value(var p, "", depth + 1)
+        if item < 0
+            go = false
+        else
+            list.push(items, item)
+            skip_ws(var p)
+            let b = peek(p)
+            p.pos += 1
+            if b == ']'
+                p.kids[me] = items
+                out = me
+                go = false
+            elif b != ','
+                p.pos -= 1
+                out = fail(var p, "a comma or a closing bracket was expected")
+                go = false
+    out
+
+// One `"key": value` member of an object, appended to `items`; false when
+// the member is malformed and `p.err` is set.
+fn read_member(var p: Parser, depth: Int, var items: [Int]) -> Bool
+    skip_ws(var p)
+    if peek(p) != '"'
+        fail(var p, "an object key must be a string")
+        return false
+    let key = read_string(var p)
+    if p.err >= 0
+        return false
+    skip_ws(var p)
+    if peek(p) != ':'
+        fail(var p, "a colon was expected")
+        return false
+    p.pos += 1
+    let item = read_value(var p, key, depth + 1)
+    if item < 0
+        return false
+    list.push(items, item)
+    true
+
+fn read_object(var p: Parser, name: Str, depth: Int) -> Int
+    p.pos += 1
+    let me = add(var p, JSON_OBJECT, "", name)
+    var items: [Int] = []
+    skip_ws(var p)
+    if peek(p) == '}'
+        p.pos += 1
+        return me
+    var out = -1
+    var go = true
+    while go
+        if not read_member(var p, depth, var items)
+            go = false
+        else
+            skip_ws(var p)
+            let b = peek(p)
+            p.pos += 1
+            if b == '}'
+                p.kids[me] = items
+                out = me
+                go = false
+            elif b != ','
+                p.pos -= 1
+                out = fail(var p, "a comma or a closing brace was expected")
+                go = false
+    out
+
+// Read a JSON document.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("[1, \"two\", {\"three\": null}]")
+//         Ok(doc) => println("${list.len(vcjson.items(doc, 0))}")     // 3
+//         Err(e)  => println(e.message())
+// ```
+pub fn parse(text: Str) -> Result<JsonDoc, VcError> []
+    var p = Parser { text: text, pos: 0, kinds: [], texts: [], names: [], kids: [], err: -1, why: "" }
+    let root = read_value(var p, "", 0)
+    if root >= 0
+        skip_ws(var p)
+        if p.pos < str.len(text)
+            fail(var p, "text follows the value")
+    if p.err >= 0
+        return Err(VcBadJson(p.err, p.why))
+    Ok(JsonDoc { kinds: p.kinds, texts: p.texts, names: p.names, kids: p.kids })
+
+// The kind of node `i`.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("true")
+//         Ok(doc) => println("${vcjson.kind(doc, 0) == JSON_BOOL}")     // true
+//         Err(e)  => println(e.message())
+// ```
+pub fn kind(doc: JsonDoc, i: Int) -> Int []
+    doc.kinds[i]
+
+// The text of node `i`.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("\"a\\nb\"")
+//         Ok(doc) => println("${str.len(vcjson.text(doc, 0))}")     // 3
+//         Err(e)  => println(e.message())
+// ```
+pub fn text(doc: JsonDoc, i: Int) -> Str []
+    doc.texts[i]
+
+// The children of node `i`: the elements of an array, the member values
+// of an object in the order written.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("[1, 2]")
+//         Ok(doc) => println("${list.len(vcjson.items(doc, 0))}")     // 2
+//         Err(e)  => println(e.message())
+// ```
+pub fn items(doc: JsonDoc, i: Int) -> [Int] []
+    var out: [Int] = []
+    for k in doc.kids[i]
+        list.push(out, k)
+    out
+
+// The key node `i` sits under, when it is a member of an object.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("{\"a\": 1}")
+//         Ok(doc) => println(vcjson.key(doc, vcjson.items(doc, 0)[0]))     // a
+//         Err(e)  => println(e.message())
+// ```
+pub fn key(doc: JsonDoc, i: Int) -> Str []
+    doc.names[i]
+
+// The member of object node `i` named `name`, or None.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     match vcjson.parse("{\"a\": 1}")
+//         Ok(doc) => println("${vcjson.member(doc, 0, "a") != None}")     // true
+//         Err(e)  => println(e.message())
+// ```
+pub fn member(doc: JsonDoc, i: Int, name: Str) -> ?Int []
+    for k in doc.kids[i]
+        if doc.names[k] == name
+            return Some(k)
+    None
+
+// A string as a JSON string literal, quotes included.  The quote, the
+// backslash and the control characters are escaped; everything else,
+// UTF-8 included, is written as it is.
+//
+// ```novo
+// use vcjson
+//
+// fn main() [io]
+//     println(vcjson.quote("a\"b\n"))     // "a\"b\n"
+// ```
+pub fn quote(s: Str) -> Str []
+    var parts: [Str] = ["\""]
+    for i in 0..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b == '"'
+            list.push(parts, "\\\"")
+        elif b == '\\'
+            list.push(parts, "\\\\")
+        elif b == '\n'
+            list.push(parts, "\\n")
+        elif b == '\r'
+            list.push(parts, "\\r")
+        elif b == '\t'
+            list.push(parts, "\\t")
+        elif b == 8
+            list.push(parts, "\\b")
+        elif b == 12
+            list.push(parts, "\\f")
+        elif b < 32
+            list.push(parts,
+                "\\u00${str.slice("0123456789abcdef", b / 16, b / 16 + 1)}${str.slice("0123456789abcdef", b % 16, b % 16 + 1)}")
+        else
+            list.push(parts, str.from_byte(b))
+    list.push(parts, "\"")
+    str.join(parts, "")

@@ -1,0 +1,635 @@
+// vcvalue.nv — what the raw text of a property value means.
+//
+// `vcard` keeps a value as it was written. This module is the step from
+// that text to something a program can use, and it needs to know the
+// property: `ADR` is seven components, `NICKNAME` is a list, `BDAY` is a
+// date that may be missing its year, and `X-COMPLAINT-URI` is nothing
+// this package has heard of.
+//
+// THE TABLE OF PROPERTIES IS RFC 6350 SECTION 6 AND ITS 3.0 PREDECESSOR.
+// `default_kind` answers the value type a property has when its
+// `VALUE` parameter is absent, and the empty string for a name that is
+// not in the table: such a value is `unknown` and is carried as the text
+// it was, which is what RFC 7095 section 5 asks and what keeps a round
+// trip exact.
+//
+// DATES KEEP THEIR SHAPE. A vCard date may leave out the year
+// (`--0415`), the day (`1996-04`), or both (`---15`), and a time may leave
+// out its hour (`-2200`). `to_extended` and `to_basic` change the
+// punctuation between ISO 8601's basic form, which vCard writes, and its
+// extended form, which jCard writes, and refuse a value that is not one
+// of the shapes. They do not fill in what is missing.
+//
+// A STRUCTURED VALUE IS CUT TWICE. A component is cut at an unescaped
+// semicolon and a component's values at an unescaped comma; the pieces
+// come back unescaped.
+
+use vcard
+use vcscan
+
+// ── The table of properties ──────────────────────────────────────────
+
+// The value type of a property when it has no `VALUE` parameter, in
+// lower case, or "" for a property this package does not know.  `LABEL`
+// and `AGENT` and the other vCard 3.0 names are in it.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.default_kind("bday"))     // date-and-or-time
+// ```
+pub fn default_kind(name: Str) -> Str []
+    let n = str.upper(name)
+    if list.contains(["SOURCE", "PHOTO", "IMPP", "GEO", "LOGO", "MEMBER", "SOUND", "URL", "FBURL",
+                      "CALADRURI", "CALURI", "AGENT"],
+                      n)
+        "uri"
+    elif list.contains(["KIND", "FN", "N", "NICKNAME", "GENDER", "ADR", "LABEL", "EMAIL", "TITLE",
+                        "ROLE", "ORG", "CATEGORIES", "NOTE", "PRODID", "XML", "NAME", "PROFILE",
+                        "CLASS", "MAILER", "SORT-STRING", "CLIENTPIDMAP", "TEL", "UID", "RELATED",
+                        "KEY", "TZ"],
+                        n)
+        "text"
+    elif n == "BDAY" or n == "ANNIVERSARY"
+        "date-and-or-time"
+    elif n == "REV"
+        "timestamp"
+    elif n == "LANG"
+        "language-tag"
+    else
+        ""
+
+// How a property's text divides: `structured` (cut at semicolons),
+// `list` (cut at commas) or `single`.  A name the table does not hold is
+// `single`.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.shape("adr"))     // structured
+// ```
+pub fn shape(name: Str) -> Str []
+    let n = str.upper(name)
+    if list.contains(["N", "ADR", "ORG", "GENDER", "CLIENTPIDMAP"], n)
+        "structured"
+    elif n == "NICKNAME" or n == "CATEGORIES"
+        "list"
+    else
+        "single"
+
+// The value type of a property: its `VALUE` parameter in lower case, else
+// the default for its name, else `unknown`.
+//
+// ```novo
+// use vcvalue
+// use vcard
+//
+// fn main() [io]
+//     let p = vcard.raw_prop("BDAY", [vcard.param("VALUE", ["text"])], "circa 1800")
+//     println(vcvalue.kind_of(p))     // text
+// ```
+pub fn kind_of(p: VcProp) -> Str []
+    match vcard.find_param(p, "VALUE")
+        Some(x) =>
+            if list.len(x.values) > 0
+                return str.lower(x.values[0])
+        None    => 0
+    let d = default_kind(p.name)
+    if d == ""
+        "unknown"
+    else
+        d
+
+// ── Cutting a value ──────────────────────────────────────────────────
+
+fn from_bytes(buf: [u8]) -> Str
+    bytes.to_str(bytes.from_byte_list(buf))
+
+// The parts of a raw value cut at an unescaped `sep`, each still escaped.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println("${list.len(vcvalue.cut("a;b\\;c;", ";"))}")     // 3
+// ```
+pub fn cut(raw: Str, sep: Str) -> [Str] []
+    let buf = bytes.to_byte_list(bytes.from_str(raw))
+    let sepb = str.byte_at_or(sep, 0, 0)
+    var out: [Str] = []
+    for k in 0..vcscan.part_count(buf, sepb)
+        var part: [u8] = list.with_capacity(list.len(buf) + 1)
+        let ok = vcscan.copy_part(buf, sepb, k, var part)
+        list.push(out, from_bytes(part))
+    out
+
+// The parts of a raw value cut at an unescaped `sep`, unescaped.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.cut_text("Jim,Jimmie", ",")[1])     // Jimmie
+// ```
+pub fn cut_text(raw: Str, sep: Str) -> [Str] []
+    var out: [Str] = []
+    for part in cut(raw, sep)
+        list.push(out, vcard.unescape_text(part))
+    out
+
+// ── Structured properties ────────────────────────────────────────────
+
+// The component `k` of a structured value as a list of unescaped values
+// (the comma-separated values inside the component).
+fn component(parts: [Str], k: Int) -> [Str]
+    if k >= list.len(parts)
+        return []
+    let items = cut_text(parts[k], ",")
+    if list.len(items) == 1 and items[0] == ""
+        return []
+    items
+
+// A name (`N`): family, given, additional names, honorific prefixes and
+// suffixes, each a list of values.
+pub struct VcName
+    family: [Str]
+    given: [Str]
+    additional: [Str]
+    prefixes: [Str]
+    suffixes: [Str]
+
+// Read the value of an `N` property.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     let n = vcvalue.parse_n("Stevenson;John;Philip,Paul;Dr.;Jr.,M.D.,A.C.P.")
+//     println(n.additional[1])     // Paul
+// ```
+pub fn parse_n(raw: Str) -> VcName []
+    let parts = cut(raw, ";")
+    VcName { family: component(parts, 0), given: component(parts, 1), additional: component(parts, 2),
+             prefixes: component(parts, 3), suffixes: component(parts, 4) }
+
+// An address (`ADR`): the post office box, the extended address, the
+// street, the locality, the region, the postal code and the country.
+pub struct VcAddress
+    po_box: [Str]
+    extended: [Str]
+    street: [Str]
+    locality: [Str]
+    region: [Str]
+    postal_code: [Str]
+    country: [Str]
+
+// Read the value of an `ADR` property.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     let a = vcvalue.parse_adr(";;123 Main Street;Any Town;CA;91921-1234;U.S.A.")
+//     println(a.street[0])     // 123 Main Street
+// ```
+pub fn parse_adr(raw: Str) -> VcAddress []
+    let parts = cut(raw, ";")
+    VcAddress { po_box: component(parts, 0), extended: component(parts, 1), street: component(parts, 2),
+                locality: component(parts, 3), region: component(parts, 4),
+                postal_code: component(parts, 5), country: component(parts, 6) }
+
+// The components of an `ORG` value: the organisation name, then its
+// units, largest first.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.parse_org("ABC\\, Inc.;North American Division;Marketing")[0])     // ABC, Inc.
+// ```
+pub fn parse_org(raw: Str) -> [Str] []
+    cut_text(raw, ";")
+
+// A gender (`GENDER`): the sex (`M`, `F`, `O`, `N`, `U` or empty) and the
+// free-text identity.
+pub struct VcGender
+    sex: Str
+    identity: Str
+
+// Read the value of a `GENDER` property.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.parse_gender("F;grrrl").identity)     // grrrl
+// ```
+pub fn parse_gender(raw: Str) -> VcGender []
+    let parts = cut_text(raw, ";")
+    let identity = if list.len(parts) > 1
+        parts[1]
+    else
+        ""
+    VcGender { sex: parts[0], identity: identity }
+
+// The values of a list property (`NICKNAME`, `CATEGORIES`), unescaped.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println("${list.len(vcvalue.text_list("INTERNET,IETF,INDUSTRY"))}")     // 3
+// ```
+pub fn text_list(raw: Str) -> [Str] []
+    cut_text(raw, ",")
+
+// A position from a `geo:` URI (RFC 5870).
+pub struct VcGeo
+    latitude: Float
+    longitude: Float
+
+// Read the value of a `GEO` property, a `geo:` URI with a latitude and a
+// longitude, and None for any other text.  Parameters after a semicolon
+// are ignored.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     match vcvalue.parse_geo("geo:37.386013,-122.082932")
+//         Some(g) => println("${g.latitude}")     // 37.386013
+//         None    => println("not a geo URI")
+// ```
+pub fn parse_geo(uri: Str) -> ?VcGeo []
+    if str.lower(str.slice(uri, 0, 4)) != "geo:"
+        return None
+    var body = str.slice(uri, 4, str.len(uri))
+    body = str.split(body, ";")[0]
+    let nums = str.split(body, ",")
+    if list.len(nums) < 2
+        return None
+    let lat = str.to_float(nums[0])
+    let lon = str.to_float(nums[1])
+    match lat
+        None    => None
+        Some(a) =>
+            match lon
+                None    => None
+                Some(b) => Some(VcGeo { latitude: a, longitude: b })
+
+// A telephone number: `uri` is true for a `tel:` URI (RFC 3966), which is
+// what vCard 4.0 prefers, and false for plain text, which is what 3.0
+// writes.  `number` is the number part, and `ext` the `ext=` parameter or
+// empty.
+pub struct VcTel
+    uri: Bool
+    number: Str
+    ext: Str
+
+// Read the value of a `TEL` property.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     let t = vcvalue.parse_tel("tel:+1-555-555-5555;ext=5555")
+//     println("${t.number} ${t.ext}")     // +1-555-555-5555 5555
+// ```
+pub fn parse_tel(raw: Str) -> VcTel []
+    if str.lower(str.slice(raw, 0, 4)) != "tel:"
+        return VcTel { uri: false, number: vcard.unescape_text(raw), ext: "" }
+    let parts = str.split(str.slice(raw, 4, str.len(raw)), ";")
+    var ext = ""
+    for k in 1..list.len(parts)
+        if str.starts_with(str.lower(parts[k]), "ext=")
+            ext = str.slice(parts[k], 4, str.len(parts[k]))
+    VcTel { uri: true, number: parts[0], ext: ext }
+
+// ── Numbers and booleans ─────────────────────────────────────────────
+
+// A BOOLEAN (RFC 6350 section 4.4): `TRUE` or `FALSE` in any case.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println("${vcvalue.parse_bool("True") == Some(true)}")     // true
+// ```
+pub fn parse_bool(raw: Str) -> ?Bool []
+    let t = str.upper(raw)
+    if t == "TRUE"
+        Some(true)
+    elif t == "FALSE"
+        Some(false)
+    else
+        None
+
+// An INTEGER (section 4.5): digits with an optional sign.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println("${vcvalue.parse_integer("+42") == Some(42)}")     // true
+// ```
+pub fn parse_integer(raw: Str) -> ?Int []
+    var t = raw
+    if str.starts_with(t, "+")
+        t = str.slice(t, 1, str.len(t))
+    if str.len(t) == 0 or str.contains(t, ".") or str.contains(t, "e") or str.contains(t, "E")
+        return None
+    str.to_int(t)
+
+// A FLOAT (section 4.6): digits with an optional sign and a decimal
+// point, and no exponent.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println("${vcvalue.parse_float("1.5") == Some(1.5)}")     // true
+// ```
+pub fn parse_float(raw: Str) -> ?Float []
+    var t = raw
+    if str.starts_with(t, "+")
+        t = str.slice(t, 1, str.len(t))
+    if str.len(t) == 0 or str.contains(t, "e") or str.contains(t, "E")
+        return None
+    str.to_float(t)
+
+// ── Dates and times ──────────────────────────────────────────────────
+
+fn all_digits(s: Str) -> Bool
+    if str.len(s) == 0
+        return false
+    for i in 0..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b < '0' or b > '9'
+            return false
+    true
+
+fn num(s: Str) -> Int
+    str.to_int(s) ?? -1
+
+// The parts of a date.  `year`, `month` and `day` are -1 when the date
+// leaves them out, and `ok` is false when the text is not a date.
+struct DateParts
+    ok: Bool
+    year: Int
+    month: Int
+    day: Int
+
+fn bad_date() -> DateParts
+    DateParts { ok: false, year: -1, month: -1, day: -1 }
+
+fn in_range(v: Int, lo: Int, hi: Int) -> Bool
+    v == -1 or v >= lo and v <= hi
+
+// A date in basic (`19960415`) or extended (`1996-04-15`) form, with the
+// reductions and truncations of RFC 6350 section 4.3.1: `1996`, `1996-04`,
+// `--0415`, `--04`, `---15`.
+fn read_date(s: Str) -> DateParts
+    let d = str.replace(s, "-", "")
+    let n = str.len(s)
+    if str.starts_with(s, "---")
+        let day = str.slice(s, 3, n)
+        if str.len(day) == 2 and all_digits(day) and in_range(num(day), 1, 31)
+            return DateParts { ok: true, year: -1, month: -1, day: num(day) }
+        return bad_date()
+    if str.starts_with(s, "--")
+        let rest = str.slice(s, 2, n)
+        let digits = str.replace(rest, "-", "")
+        if not all_digits(digits) or str.len(digits) != 2 and str.len(digits) != 4
+            return bad_date()
+        let month = num(str.slice(digits, 0, 2))
+        let day = if str.len(digits) == 4
+            num(str.slice(digits, 2, 4))
+        else
+            -1
+        if in_range(month, 1, 12) and in_range(day, 1, 31)
+            return DateParts { ok: true, year: -1, month: month, day: day }
+        return bad_date()
+    if not all_digits(d) or str.len(d) != 4 and str.len(d) != 6 and str.len(d) != 8
+        return bad_date()
+    let year = num(str.slice(d, 0, 4))
+    let month = if str.len(d) >= 6
+        num(str.slice(d, 4, 6))
+    else
+        -1
+    let day = if str.len(d) == 8
+        num(str.slice(d, 6, 8))
+    else
+        -1
+    if in_range(month, 1, 12) and in_range(day, 1, 31)
+        return DateParts { ok: true, year: year, month: month, day: day }
+    bad_date()
+
+fn pad2(v: Int) -> Str
+    if v < 10
+        "0${v}"
+    else
+        str.from_int(v)
+
+fn pad4(v: Int) -> Str
+    str.pad_left(str.from_int(v), 4, "0")
+
+// A date as text, in the extended form when `extended` is true.
+fn show_date(d: DateParts, extended: Bool) -> Str
+    let dash = if extended
+        "-"
+    else
+        ""
+    if d.year < 0 and d.month < 0
+        return "---${pad2(d.day)}"
+    if d.year < 0
+        if d.day < 0
+            return "--${pad2(d.month)}"
+        return "--${pad2(d.month)}${dash}${pad2(d.day)}"
+    if d.month < 0
+        return pad4(d.year)
+    if d.day < 0
+        return "${pad4(d.year)}-${pad2(d.month)}"
+    "${pad4(d.year)}${dash}${pad2(d.month)}${dash}${pad2(d.day)}"
+
+// The parts of a time of day and its zone, in either form.
+struct TimeParts
+    ok: Bool
+    lead: Int
+    first: Int
+    second: Int
+    third: Int
+    zone: Str
+
+fn bad_time() -> TimeParts
+    TimeParts { ok: false, lead: 0, first: -1, second: -1, third: -1, zone: "" }
+
+// The position where a zone designator begins in a time, or the length.
+fn zone_start(s: Str, from: Int) -> Int
+    for i in from..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b == 'Z' or b == '+' or b == '-'
+            return i
+    str.len(s)
+
+// A zone designator in either form, as hours and minutes.
+fn read_zone(z: Str) -> Str
+    if z == ""
+        return ""
+    if z == "Z"
+        return "Z"
+    let sign = str.slice(z, 0, 1)
+    let digits = str.replace(str.slice(z, 1, str.len(z)), ":", "")
+    if sign != "+" and sign != "-"
+        return "?"
+    if not all_digits(digits) or str.len(digits) != 2 and str.len(digits) != 4
+        return "?"
+    if num(str.slice(digits, 0, 2)) > 23
+        return "?"
+    if str.len(digits) == 4 and num(str.slice(digits, 2, 4)) > 59
+        return "?"
+    "${sign}${digits}"
+
+// A time in basic or extended form: `232050`, `23:20`, `23`, `-2050`,
+// `-20`, `--50`, and any of them with a zone.
+fn read_time(s: Str) -> TimeParts
+    var lead = 0
+    if str.starts_with(s, "--")
+        lead = 2
+    elif str.starts_with(s, "-")
+        lead = 1
+    let zs = zone_start(s, lead)
+    let body = str.replace(str.slice(s, lead, zs), ":", "")
+    let zone = read_zone(str.slice(s, zs, str.len(s)))
+    if zone == "?" or not all_digits(body)
+        return bad_time()
+    let n = str.len(body)
+    let ok_len = lead == 0 and (n == 2 or n == 4 or n == 6) or lead == 1 and (n == 2 or n == 4)
+        or lead == 2 and n == 2
+    if not ok_len
+        return bad_time()
+    let a = num(str.slice(body, 0, 2))
+    let b = if n >= 4
+        num(str.slice(body, 2, 4))
+    else
+        -1
+    let c = if n == 6
+        num(str.slice(body, 4, 6))
+    else
+        -1
+    // The first number is an hour, a minute or a second, by the lead; a
+    // second may be 60 for a leap second.
+    if lead == 0 and (a > 23 or b > 59 or c > 60)
+        return bad_time()
+    if lead == 1 and (a > 59 or b > 60)
+        return bad_time()
+    if lead == 2 and a > 60
+        return bad_time()
+    TimeParts { ok: true, lead: lead, first: a, second: b, third: c, zone: zone }
+
+// A zone designator, with a colon between hours and minutes when
+// `extended` is true.
+fn show_zone(z: Str, extended: Bool) -> Str
+    if extended and str.len(z) == 5
+        return "${str.slice(z, 0, 3)}:${str.slice(z, 3, 5)}"
+    z
+
+fn show_time(t: TimeParts, extended: Bool) -> Str
+    let colon = if extended
+        ":"
+    else
+        ""
+    let z = show_zone(t.zone, extended)
+    let lead = str.repeat("-", t.lead)
+    var body = pad2(t.first)
+    if t.second >= 0
+        body = "${body}${colon}${pad2(t.second)}"
+    if t.third >= 0
+        body = "${body}${colon}${pad2(t.third)}"
+    "${lead}${body}${z}"
+
+// How the text of a date-time is divided at the `T`.
+struct Split
+    date: Str
+    time: Str
+    has_t: Bool
+
+fn split_t(s: Str) -> Split
+    match str.index(s, "T")
+        None    => Split { date: s, time: "", has_t: false }
+        Some(k) => Split { date: str.slice(s, 0, k), time: str.slice(s, k + 1, str.len(s)), has_t: true }
+
+// A date-time, whose date may be truncated and whose time may be reduced.
+fn convert_date_time(text: Str, extended: Bool, complete: Bool) -> ?Str
+    let sp = split_t(text)
+    if not sp.has_t or sp.date == ""
+        return None
+    let d = read_date(sp.date)
+    let t = read_time(sp.time)
+    if not d.ok or not t.ok
+        return None
+    if complete and (d.year < 0 or d.month < 0 or d.day < 0 or t.lead != 0 or t.third < 0)
+        return None
+    Some("${show_date(d, extended)}T${show_time(t, extended)}")
+
+fn convert(text: Str, kind: Str, extended: Bool) -> ?Str
+    if kind == "utc-offset"
+        let z = read_zone(text)
+        if z == "?" or z == "Z" or z == ""
+            return None
+        return Some(show_zone(z, extended))
+    if kind == "date"
+        let d = read_date(text)
+        if not d.ok
+            return None
+        return Some(show_date(d, extended))
+    if kind == "time"
+        let t = read_time(text)
+        if not t.ok
+            return None
+        return Some(show_time(t, extended))
+    if kind == "date-time"
+        return convert_date_time(text, extended, false)
+    if kind == "timestamp"
+        return convert_date_time(text, extended, true)
+    if kind == "date-and-or-time"
+        if str.starts_with(text, "T")
+            let t = read_time(str.slice(text, 1, str.len(text)))
+            if not t.ok
+                return None
+            return Some("T${show_time(t, extended)}")
+        if str.contains(text, "T")
+            return convert_date_time(text, extended, false)
+        let d = read_date(text)
+        if not d.ok
+            return None
+        return Some(show_date(d, extended))
+    None
+
+// A date, time or date-time in the extended form jCard writes
+// (`1996-04-15T10:22:00Z`).  `kind` is `date`, `time`, `date-time`,
+// `date-and-or-time`, `timestamp` or `utc-offset`.  Text that is not
+// of that shape answers None; so does any other kind.  The input may be
+// in either form already.
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.to_extended("19850412T232050+0400", "date-time") ?? "")
+//     // 1985-04-12T23:20:50+04:00
+// ```
+pub fn to_extended(text: Str, kind: Str) -> ?Str []
+    convert(text, kind, true)
+
+// The same value in the basic form vCard writes (`19961022T140000Z`).
+//
+// ```novo
+// use vcvalue
+//
+// fn main() [io]
+//     println(vcvalue.to_basic("--04-12T23:20", "date-and-or-time") ?? "")     // --0412T2320
+// ```
+pub fn to_basic(text: Str, kind: Str) -> ?Str []
+    convert(text, kind, false)

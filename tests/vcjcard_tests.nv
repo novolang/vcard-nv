@@ -1,0 +1,199 @@
+// vcjcard_tests.nv — vCard to jCard and back.
+//
+// The vectors are the examples of RFC 7095 sections 3 and 5, each as
+// the vCard line and the jCard property the RFC prints beside it. A
+// property is converted on its own: the helper wraps it in a card, takes
+// the property back out of the jCard and compares its JSON.
+
+use std.test
+use vcard
+use vcerror
+use vcjcard
+
+// The jCard text of a card that holds one property line.
+fn jcard_of(line: Str) -> Str
+    match vcard.parse("BEGIN:VCARD\nVERSION:4.0\n${line}\nEND:VCARD\n")
+        Err(e) => "CARD: ${e.message()}"
+        Ok(c)  => vcjcard.to_jcard(c)
+
+// The JSON of the one property, without the card round it.
+fn prop(line: Str) -> Str
+    let j = jcard_of(line)
+    let head = "[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],"
+    if str.starts_with(j, head) and str.ends_with(j, "]]")
+        return str.slice(j, str.len(head), str.len(j) - 2)
+    j
+
+fn vcard_of(json: Str) -> Str
+    match vcjcard.from_jcard("[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],${json}]]")
+        Err(e)    => "ERR ${e.message()}"
+        Ok(cards) =>
+            let p = cards[0].props[0]
+            let g = if p.group == ""
+                ""
+            else
+                "${p.group}."
+            var ps = ""
+            for x in p.params
+                ps = "${ps};${x.name}=${str.join(x.values, ",")}"
+            "${g}${p.name}${ps}:${p.value}"
+
+fn refused(json: Str) -> Str
+    match vcjcard.from_jcard(json)
+        Ok(_)  => "read"
+        Err(e) => vcerror.code(e) + ": " + e.message()
+
+// ── vCard to jCard ───────────────────────────────────────────────────
+
+@test
+fn test_rfc_7095_section_3_3_1_3_structured_values() [io]
+    test.assert(prop("ADR:;;123 Main Street;Any Town;CA;91921-1234;U.S.A.")
+        == "[\"adr\",{},\"text\",[\"\",\"\",\"123 Main Street\",\"Any Town\",\"CA\",\"91921-1234\",\"U.S.A.\"]]")
+    test.assert(prop("ADR:;;My Street,Left Side,Second Shack;Hometown;PA;18252;U.S.A.")
+        == "[\"adr\",{},\"text\",[\"\",\"\",[\"My Street\",\"Left Side\",\"Second Shack\"],\"Hometown\",\"PA\",\"18252\",\"U.S.A.\"]]")
+    test.assert(prop("ADR;LABEL=\"123 Maple Ave\\nSuite 901\\nVancouver BC\\nA1B 2C9\\nCanada\":;;;;;;")
+        == "[\"adr\",{\"label\":\"123 Maple Ave\\\\nSuite 901\\\\nVancouver BC\\\\nA1B 2C9\\\\nCanada\"},\"text\",[\"\",\"\",\"\",\"\",\"\",\"\",\"\"]]")
+    test.assert(prop("GENDER:F;grrrl") == "[\"gender\",{},\"text\",[\"F\",\"grrrl\"]]")
+    test.assert(prop("GENDER:M") == "[\"gender\",{},\"text\",\"M\"]")
+    test.case("a name with all five components, one of them a list, and a short ADR padded")
+    test.assert(prop("N:Perreault;Simon;;;ing. jr,M.Sc.")
+        == "[\"n\",{},\"text\",[\"Perreault\",\"Simon\",\"\",\"\",[\"ing. jr\",\"M.Sc.\"]]]")
+    test.assert(prop("ADR:;;street") == "[\"adr\",{},\"text\",[\"\",\"\",\"street\",\"\",\"\",\"\",\"\"]]")
+    test.assert(prop("ORG:ABC\\, Inc.;North American Division;Marketing")
+        == "[\"org\",{},\"text\",[\"ABC, Inc.\",\"North American Division\",\"Marketing\"]]")
+    test.assert(prop("ORG:ABC") == "[\"org\",{},\"text\",\"ABC\"]")
+    test.assert(prop("CLIENTPIDMAP:1;urn:uuid:3df403f4") == "[\"clientpidmap\",{},\"text\",[\"1\",\"urn:uuid:3df403f4\"]]")
+
+@test
+fn test_rfc_7095_section_3_3_and_3_4_properties_and_parameters() [io]
+    test.case("a multi-valued property")
+    test.assert(prop("CATEGORIES:computers,cameras") == "[\"categories\",{},\"text\",\"computers\",\"cameras\"]")
+    test.assert(prop("NICKNAME:Jim,Jimmie") == "[\"nickname\",{},\"text\",\"Jim\",\"Jimmie\"]")
+    test.case("the group becomes a parameter")
+    test.assert(prop("CONTACT.FN:Mr. John Q. Public\\, Esq.")
+        == "[\"fn\",{\"group\":\"CONTACT\"},\"text\",\"Mr. John Q. Public, Esq.\"]")
+    test.case("a language parameter, and a multi-valued one")
+    test.assert(prop("ROLE;LANGUAGE=tr:hoca") == "[\"role\",{\"language\":\"tr\"},\"text\",\"hoca\"]")
+    test.assert(prop("N;SORT-AS=\"Harten,Rene\":van der Harten;Rene,J.;Sir;R.D.O.N.")
+        == "[\"n\",{\"sort-as\":[\"Harten\",\"Rene\"]},\"text\",[\"van der Harten\",[\"Rene\",\"J.\"],\"Sir\",\"R.D.O.N.\",\"\"]]")
+    test.assert(prop("TEL;TYPE=work:1") == "[\"tel\",{\"type\":\"work\"},\"uri\",\"1\"]" or prop("TEL;TYPE=work:1") == "[\"tel\",{\"type\":\"work\"},\"text\",\"1\"]")
+    test.assert(prop("TEL;TYPE=work,voice;PID=1.1,2.1:1") == "[\"tel\",{\"type\":[\"work\",\"voice\"],\"pid\":[\"1.1\",\"2.1\"]},\"text\",\"1\"]")
+    test.case("the VALUE parameter is the type and is not repeated")
+    test.assert(prop("TEL;VALUE=uri;PREF=1:tel:+1-555") == "[\"tel\",{\"pref\":\"1\"},\"uri\",\"tel:+1-555\"]")
+    test.case("an unrecognised parameter is a string")
+    test.assert(prop("GENDER;X-PROBABILITY=0.8:M") == "[\"gender\",{\"x-probability\":\"0.8\"},\"text\",\"M\"]")
+    test.case("the kinds of text and uri")
+    test.assert(prop("KIND:group") == "[\"kind\",{},\"text\",\"group\"]")
+    test.assert(prop("SOURCE:ldap://ldap.example.com/cn=babs%20jensen") == "[\"source\",{},\"uri\",\"ldap://ldap.example.com/cn=babs%20jensen\"]")
+    test.assert(prop("LANG:de") == "[\"lang\",{},\"language-tag\",\"de\"]")
+
+@test
+fn test_rfc_7095_section_3_5_dates_booleans_and_numbers() [io]
+    test.assert(prop("BDAY:19850412") == "[\"bday\",{},\"date-and-or-time\",\"1985-04-12\"]")
+    test.assert(prop("BDAY;VALUE=date:--0412") == "[\"bday\",{},\"date\",\"--04-12\"]")
+    test.assert(prop("BDAY:---22T1400") == "[\"bday\",{},\"date-and-or-time\",\"---22T14:00\"]")
+    test.assert(prop("BDAY:T1230") == "[\"bday\",{},\"date-and-or-time\",\"T12:30\"]")
+    test.assert(prop("BDAY;VALUE=text:circa 1800") == "[\"bday\",{},\"text\",\"circa 1800\"]")
+    test.assert(prop("ANNIVERSARY;VALUE=date-time:19850412T232050+0400") == "[\"anniversary\",{},\"date-time\",\"1985-04-12T23:20:50+04:00\"]")
+    test.assert(prop("REV:20130214T123000-0500") == "[\"rev\",{},\"timestamp\",\"2013-02-14T12:30:00-05:00\"]")
+    test.assert(prop("TZ;VALUE=utc-offset:-0500") == "[\"tz\",{},\"utc-offset\",\"-05:00\"]")
+    test.assert(prop("X-TIME;VALUE=time:123000Z") == "[\"x-time\",{},\"time\",\"12:30:00Z\"]")
+    test.assert(prop("X-NON-SMOKING;VALUE=boolean:TRUE") == "[\"x-non-smoking\",{},\"boolean\",true]")
+    test.assert(prop("X-NON-SMOKING;VALUE=boolean:false") == "[\"x-non-smoking\",{},\"boolean\",false]")
+    test.assert(prop("X-KARMA-POINTS;VALUE=integer:42") == "[\"x-karma-points\",{},\"integer\",42]")
+    test.assert(prop("X-GRADE;VALUE=float:1.3") == "[\"x-grade\",{},\"float\",1.3]")
+
+@test
+fn test_rfc_7095_section_5_unknown_values() [io]
+    test.case("a property with no known type, and a VALUE that is not understood")
+    test.assert(prop("X-COMPLAINT-URI:mailto:abuse@example.org") == "[\"x-complaint-uri\",{},\"unknown\",\"mailto:abuse@example.org\"]")
+    test.assert(prop("X-COFFEE-DATA:Stenophylla;Guinea\\,Africa") == "[\"x-coffee-data\",{},\"unknown\",\"Stenophylla;Guinea\\\\,Africa\"]")
+    test.assert(prop("X-A;VALUE=x-custom:v") == "[\"x-a\",{\"value\":\"x-custom\"},\"unknown\",\"v\"]")
+    test.case("a value that does not read as the type it declares travels as unknown with the type kept")
+    test.assert(prop("BDAY;VALUE=date:abc") == "[\"bday\",{\"value\":\"date\"},\"unknown\",\"abc\"]")
+    test.assert(prop("X-B;VALUE=boolean:maybe") == "[\"x-b\",{\"value\":\"boolean\"},\"unknown\",\"maybe\"]")
+    test.assert(prop("X-I;VALUE=integer:1.5") == "[\"x-i\",{\"value\":\"integer\"},\"unknown\",\"1.5\"]")
+    test.assert(prop("X-F;VALUE=float:1e5") == "[\"x-f\",{\"value\":\"float\"},\"unknown\",\"1e5\"]")
+
+@test
+fn test_a_card_is_a_jcard_and_several_are_an_array() [io]
+    let c = VCard { version: "", props: [vcard.text_prop("FN", "Ann")] }
+    test.assert(vcjcard.to_jcard(c) == "[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Ann\"]]]")
+    let d = VCard { version: "3.0", props: [] }
+    test.assert(vcjcard.to_jcard(d) == "[\"vcard\",[[\"version\",{},\"text\",\"3.0\"]]]")
+    test.assert(vcjcard.to_jcard_all([c, d]) == "[${vcjcard.to_jcard(c)},${vcjcard.to_jcard(d)}]")
+    test.assert(vcjcard.to_jcard_all([]) == "[]")
+
+// ── jCard to vCard ───────────────────────────────────────────────────
+
+@test
+fn test_a_jcard_property_is_written_as_a_vcard_line() [io]
+    test.assert(vcard_of("[\"fn\",{},\"text\",\"Mr. John Q. Public, Esq.\"]") == "FN:Mr. John Q. Public\\, Esq.")
+    test.assert(vcard_of("[\"fn\",{\"group\":\"CONTACT\"},\"text\",\"x\"]") == "CONTACT.FN:x")
+    test.assert(vcard_of("[\"adr\",{},\"text\",[\"\",\"\",[\"My Street\",\"Left Side\"],\"Hometown\",\"PA\",\"18252\",\"U.S.A.\"]]")
+        == "ADR:;;My Street,Left Side;Hometown;PA;18252;U.S.A.")
+    test.assert(vcard_of("[\"gender\",{},\"text\",[\"F\",\"grrrl\"]]") == "GENDER:F;grrrl")
+    test.assert(vcard_of("[\"gender\",{},\"text\",\"M\"]") == "GENDER:M")
+    test.assert(vcard_of("[\"categories\",{},\"text\",\"computers\",\"cameras\"]") == "CATEGORIES:computers,cameras")
+    test.assert(vcard_of("[\"org\",{},\"text\",\"ABC, Inc.\"]") == "ORG:ABC\\, Inc.")
+    test.case("parameters: a string, an array, a number, a boolean")
+    test.assert(vcard_of("[\"tel\",{\"type\":[\"work\",\"voice\"],\"pref\":1},\"uri\",\"tel:1\"]") == "TEL;VALUE=uri;TYPE=work,voice;PREF=1:tel:1")
+    test.assert(vcard_of("[\"role\",{\"language\":\"tr\"},\"text\",\"hoca\"]") == "ROLE;LANGUAGE=tr:hoca")
+    test.case("a type that is not the default adds VALUE, and one that is does not")
+    test.assert(vcard_of("[\"bday\",{},\"date\",\"1985-04-12\"]") == "BDAY;VALUE=date:19850412")
+    test.assert(vcard_of("[\"bday\",{},\"date-and-or-time\",\"1985-04-12\"]") == "BDAY:19850412")
+    test.assert(vcard_of("[\"x-b\",{},\"boolean\",true]") == "X-B;VALUE=boolean:TRUE")
+    test.assert(vcard_of("[\"x-i\",{},\"integer\",95]") == "X-I;VALUE=integer:95")
+    test.assert(vcard_of("[\"x-f\",{},\"float\",1.3]") == "X-F;VALUE=float:1.3")
+    test.assert(vcard_of("[\"tz\",{},\"utc-offset\",\"-05:00\"]") == "TZ;VALUE=utc-offset:-0500")
+    test.assert(vcard_of("[\"lang\",{},\"language-tag\",\"de\"]") == "LANG:de")
+    test.assert(vcard_of("[\"source\",{},\"uri\",\"ldap://x\"]") == "SOURCE:ldap://x")
+    test.case("unknown keeps its text untouched and writes no VALUE")
+    test.assert(vcard_of("[\"x-coffee-data\",{},\"unknown\",\"Stenophylla;Guinea\\\\,Africa\"]") == "X-COFFEE-DATA:Stenophylla;Guinea\\,Africa")
+    test.assert(vcard_of("[\"bday\",{\"value\":\"date\"},\"unknown\",\"abc\"]") == "BDAY;VALUE=date:abc")
+
+@test
+fn test_version_and_several_cards_come_back() [io]
+    match vcjcard.from_jcard("[\"vcard\",[[\"version\",{},\"text\",\"3.0\"],[\"fn\",{},\"text\",\"A\"]]]")
+        Err(e)    => test.fail(e.message())
+        Ok(cards) =>
+            test.assert(list.len(cards) == 1 and cards[0].version == "3.0" and list.len(cards[0].props) == 1)
+    match vcjcard.from_jcard("[[\"vcard\",[]],[\"vcard\",[[\"fn\",{},\"text\",\"B\"]]]]")
+        Err(e)    => test.fail(e.message())
+        Ok(cards) =>
+            test.assert(list.len(cards) == 2 and cards[0].version == "" and cards[1].props[0].value == "B")
+    match vcjcard.from_jcard("[]")
+        Err(e)    => test.fail(e.message())
+        Ok(cards) => test.assert(list.len(cards) == 0)
+
+@test
+fn test_a_card_survives_the_trip_to_json_and_back() [io]
+    let text = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Simon Perreault\r\nN;SORT-AS=Perreault:Perreault;Simon;;;ing. jr,M.Sc.\r\nBDAY:--0203\r\nANNIVERSARY:20090808T1430-0500\r\nGENDER:M\r\nLANG;PREF=1:fr\r\nORG;TYPE=work:Viagenie\r\nADR;TYPE=work:;Suite D2-630;2875 Laurier;Quebec;QC;G1V 2M2;Canada\r\nTEL;VALUE=uri;TYPE=\"work,voice\";PREF=1:tel:+1-418-656-9254;ext=102\r\nEMAIL;TYPE=work:simon.perreault@viagenie.ca\r\nGEO;TYPE=work:geo:46.772673,-71.282945\r\nTZ:-0500\r\nURL;TYPE=home:http://nomis80.org\r\nitem1.NOTE:a\\, b\\nc\r\nREV:20150101T000000Z\r\nEND:VCARD\r\n"
+    match vcard.parse_all(text)
+        Err(e)    => test.fail(e.message())
+        Ok(cards) =>
+            let wire = vcjcard.to_jcard_all(cards)
+            match vcjcard.from_jcard(wire)
+                Err(e)   => test.fail(e.message())
+                Ok(back) => test.assert(vcjcard.to_jcard_all(back) == wire)
+
+// ── What is refused ──────────────────────────────────────────────────
+
+@test
+fn test_json_that_is_not_a_jcard_is_refused() [io]
+    test.assert(str.starts_with(refused("[1,"), "bad-json: "))
+    test.assert(refused("{}") == "bad-jcard: the JSON is not a jCard: the document is not an array")
+    test.assert(refused("[\"vcard\"]") == "bad-jcard: the JSON is not a jCard: a jCard is an array of two elements")
+    test.assert(refused("[\"nope\",[]]") == "bad-jcard: the JSON is not a jCard: a jCard begins with the string \"vcard\"")
+    test.assert(refused("[[1,[]]]") == "bad-jcard: the JSON is not a jCard: a jCard begins with the string \"vcard\"")
+    test.assert(refused("[\"vcard\",\"x\"]") == "bad-jcard: the JSON is not a jCard: the properties of a jCard are an array")
+    test.assert(refused("[1,2]") == "bad-jcard: the JSON is not a jCard: a jCard is an array of two elements")
+    test.assert(refused("[[\"vcard\",[]],5]") == "bad-jcard: the JSON is not a jCard: a jCard is an array of two elements")
+    test.assert(refused("[\"vcard\",[[\"fn\",{},\"text\"]]]") == "bad-jcard: the JSON is not a jCard: a property is an array of at least four elements")
+    test.assert(refused("[\"vcard\",[\"fn\"]]") == "bad-jcard: the JSON is not a jCard: a property is an array of at least four elements")
+    test.assert(refused("[\"vcard\",[[1,{},\"text\",\"x\"]]]") == "bad-jcard: the JSON is not a jCard: a property name must be a string")
+    test.assert(refused("[\"vcard\",[[\"fn\",[],\"text\",\"x\"]]]") == "bad-jcard: the JSON is not a jCard: the parameters of a property must be an object")
+    test.assert(refused("[\"vcard\",[[\"fn\",{},5,\"x\"]]]") == "bad-jcard: the JSON is not a jCard: the type of a property must be a string")
+    test.assert(refused("[\"vcard\",[[\"bday\",{},\"date\",\"abc\"]]]") == "bad-jcard: the JSON is not a jCard: BDAY does not hold a date: `abc`")
+    test.assert(refused("[[\"vcard\",[]],[\"vcard\",[[\"bday\",{},\"date\",\"abc\"]]]]") == "bad-jcard: the JSON is not a jCard: BDAY does not hold a date: `abc`")
+    test.assert(refused("[\"vcard\",[[\"fn\",{},\"text\",\"x\"]]]") == "read")

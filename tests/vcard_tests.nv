@@ -1,0 +1,178 @@
+// vcard_tests.nv — a whole card read and written, in both versions, and
+// the faults.
+//
+// RFC 6350 and RFC 2426's own cards are in rfc_vectors_tests.nv. These
+// tests hold what the RFCs do not give a card for: the version
+// differences named one at a time, each refusal, and the accessors.
+
+use std.test
+use vcard
+use vcerror
+
+fn card(text: Str) -> VCard
+    match vcard.parse(text)
+        Ok(c)  => c
+        Err(e) =>
+            test.fail(e.message())
+            VCard { version: "", props: [] }
+
+fn refusal(text: Str) -> Str
+    match vcard.parse_all(text)
+        Ok(_)  => "read"
+        Err(e) => vcerror.code(e) + ": " + e.message()
+
+// ── Reading ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_card_is_read_with_groups_parameters_and_raw_values() [io]
+    let c = card("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann\r\nitem1.TEL;TYPE=\"work,voice\";PREF=1;LABEL=\"a^nb\":+1\\,2\r\nEND:VCARD\r\n")
+    test.assert(c.version == "4.0" and list.len(c.props) == 2)
+    let t = c.props[1]
+    test.assert(t.group == "item1" and t.name == "TEL" and t.value == "+1\\,2")
+    test.assert(t.params[0].name == "TYPE" and t.params[0].values == ["work", "voice"])
+    test.assert(t.params[1].values == ["1"])
+    test.assert(t.params[2].values == ["a\nb"])
+    test.assert(vcard.has_type(t, "VOICE") and vcard.has_type(t, "home") == false)
+
+@test
+fn test_version_3_0_differences_are_read_at_the_edges() [io]
+    test.case("a parameter with no name is a TYPE, and the types are a list")
+    let c = card("BEGIN:vCard\nVERSION:3.0\nTEL;WORK;VOICE:+1\nADR;TYPE=WORK,POSTAL,PARCEL:;;street\nEND:vCard\n")
+    test.assert(c.version == "3.0")
+    test.assert(c.props[0].params[0].name == "TYPE" and c.props[0].params[0].values == ["WORK"])
+    test.assert(c.props[0].params[1].values == ["VOICE"])
+    test.assert(c.props[1].params[0].values == ["WORK", "POSTAL", "PARCEL"])
+    test.case("a caret is a caret, and CHARSET and ENCODING are parameters")
+    let d = card("BEGIN:VCARD\nVERSION:3.0\nX-A;LABEL=a^nb;CHARSET=UTF-8;ENCODING=b:Zm9v\nEND:VCARD\n")
+    test.assert(d.props[0].params[0].values == ["a^nb"])
+    test.assert(d.props[0].params[1].name == "CHARSET" and d.props[0].params[2].values == ["b"])
+    test.case("in a 4.0 card the same caret is a line feed")
+    let e = card("BEGIN:VCARD\nVERSION:4.0\nX-A;LABEL=a^nb:v\nEND:VCARD\n")
+    test.assert(e.props[0].params[0].values == ["a\nb"])
+
+@test
+fn test_several_cards_blank_lines_and_a_card_without_a_version() [io]
+    match vcard.parse_all("\r\nBEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:B\r\nEND:VCARD\r\n")
+        Err(e)    => test.fail(e.message())
+        Ok(cards) =>
+            test.assert(list.len(cards) == 2)
+            test.assert(cards[0].version == "" and cards[1].version == "4.0")
+            test.assert(str.contains(vcard.write(cards[0]), "VERSION:4.0"))
+    match vcard.parse_all("")
+        Ok(cards) => test.assert(list.len(cards) == 0)
+        Err(e)    => test.fail(e.message())
+
+@test
+fn test_a_text_that_is_not_balanced_cards_is_refused() [io]
+    test.assert(refusal("FN:x\r\n") == "unbalanced: the cards are not balanced: FN is outside a card")
+    test.assert(refusal("BEGIN:VCARD\r\nFN:x\r\n") == "unbalanced: the cards are not balanced: a card is never ended")
+    test.assert(refusal("BEGIN:VCARD\r\nBEGIN:VCARD\r\n") == "unbalanced: the cards are not balanced: a BEGIN inside a card")
+    test.assert(refusal("BEGIN:VEVENT\r\n") == "unbalanced: the cards are not balanced: a BEGIN of VEVENT, which is not a vCard")
+    test.assert(refusal("BEGIN:VCARD\r\nEND:VEVENT\r\n") == "unbalanced: the cards are not balanced: an END of VEVENT, which is not a vCard")
+    test.assert(refusal("END:VCARD\r\n") == "unbalanced: the cards are not balanced: END is outside a card")
+    test.assert(refusal("BEGIN:VCARD\r\nFN x\r\nEND:VCARD\r\n") == "malformed-line: content line 2 has no property name or no colon")
+    test.case("a grouped BEGIN is an ordinary property, and so outside a card")
+    test.assert(refusal("g.BEGIN:VCARD\r\n") == "unbalanced: the cards are not balanced: BEGIN is outside a card")
+    test.case("a grouped VERSION and END are properties of the card")
+    match vcard.parse_all("BEGIN:VCARD\nVERSION:4.0\ng.VERSION:9\ng.END:x\nEND:VCARD\n")
+        Err(e)    => test.fail(e.message())
+        Ok(cards) => test.assert(list.len(cards[0].props) == 2)
+    match vcard.parse("")
+        Err(e) => test.assert(e.message() == "the cards are not balanced: there is no card in the text")
+        Ok(_)  => test.fail("an empty text has no card")
+
+// ── Writing ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_card_is_written_with_its_version_first_and_folded() [io]
+    let long = vcard.text_prop("NOTE", str.repeat("word ", 30))
+    let c = VCard { version: "4.0", props: [vcard.text_prop("FN", "Ann, B"), long] }
+    let s = vcard.write(c)
+    test.assert(str.starts_with(s, "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann\\, B\r\nNOTE:word word"))
+    test.assert(str.ends_with(s, "END:VCARD\r\n"))
+    for l in str.split(s, "\r\n")
+        test.assert(str.len(l) <= 75)
+    match vcard.parse(s)
+        Err(e)   => test.fail(e.message())
+        Ok(back) => test.assert(vcard.text_of(back.props[1]) == str.repeat("word ", 30))
+
+@test
+fn test_a_3_0_card_is_written_without_6868_escapes() [io]
+    let p = vcard.raw_prop("X-A", [vcard.param("LABEL", ["a\"b^c"])], "v")
+    let three = vcard.write(VCard { version: "3.0", props: [p] })
+    test.assert(str.contains(three, "X-A;LABEL=a'b^c:v"))
+    let four = vcard.write(VCard { version: "4.0", props: [p] })
+    test.assert(str.contains(four, "X-A;LABEL=a^'b^^c:v"))
+
+@test
+fn test_parameters_with_several_values_and_awkward_characters_survive_a_round_trip() [io]
+    let p = VcProp { group: "g", name: "N", params: [vcard.param("SORT-AS", ["Harten", "Rene"]),
+                                                        vcard.param("TYPE", ["a", "b"]),
+                                                        vcard.param("X-Q", ["say \"hi\"\nthere: ^"])],
+                     value: "van der Harten;Rene;;;" }
+    let s = vcard.write(VCard { version: "4.0", props: [p] })
+    test.assert(str.contains(str.replace(s, "\r\n ", ""),
+        "g.N;SORT-AS=Harten,Rene;TYPE=a,b;X-Q=\"say ^'hi^'^nthere: ^^\":van der Harten;Rene;;;"))
+    let back = card(s)
+    test.assert(back.props[0].group == "g")
+    test.assert(back.props[0].params[0].values == ["Harten", "Rene"])
+    test.assert(back.props[0].params[2].values == ["say \"hi\"\nthere: ^"])
+    test.assert(vcard.write(back) == s)
+
+@test
+fn test_several_cards_are_written_one_after_another() [io]
+    let a = VCard { version: "4.0", props: [vcard.text_prop("FN", "A")] }
+    let b = VCard { version: "3.0", props: [vcard.text_prop("FN", "B")] }
+    let s = vcard.write_all([a, b])
+    test.assert(s == "${vcard.write(a)}${vcard.write(b)}")
+    test.assert(vcard.write_all([]) == "")
+
+// ── Reaching into a card, and building one ───────────────────────────
+
+@test
+fn test_properties_and_parameters_are_found_by_name_in_any_case() [io]
+    let c = VCard { version: "4.0", props: [vcard.text_prop("TEL", "1"), vcard.text_prop("FN", "A"),
+                                             vcard.text_prop("tel", "2")] }
+    test.assert(vcard.find_all(c, "Tel") == [c.props[0], c.props[2]] or list.len(vcard.find_all(c, "Tel")) == 2)
+    match vcard.find(c, "fn")
+        Some(p) => test.assert(p.value == "A")
+        None    => test.fail("FN is there")
+    test.assert(vcard.find(c, "NOTE") == None)
+    test.assert(list.len(vcard.find_all(c, "NOTE")) == 0)
+    let p = vcard.raw_prop("tel", [vcard.param("pref", ["1"]), vcard.param("type", ["Work"])], "x")
+    test.assert(p.name == "TEL")
+    test.assert(vcard.find_param(p, "PREF") != None)
+    test.assert(vcard.find_param(p, "ALTID") == None)
+    test.assert(vcard.has_type(p, "work"))
+    test.assert(vcard.has_type(p, "home") == false)
+    test.assert(vcard.has_type(vcard.raw_prop("tel", [], "x"), "work") == false)
+
+@test
+fn test_text_is_escaped_and_unescaped() [io]
+    test.assert(vcard.escape_text("a;b,c\\d\ne\rf") == "a\\;b\\,c\\\\d\\nef")
+    test.assert(vcard.unescape_text("a\\;b\\,c\\\\d\\ne\\Nf") == "a;b,c\\d\ne\nf")
+    test.assert(vcard.text_of(vcard.text_prop("NOTE", "x;y")) == "x;y")
+    test.assert(vcard.text_prop("note", "a").name == "NOTE")
+    test.assert(vcard.param("type", ["a"]).name == "TYPE")
+
+@test
+fn test_the_faults_describe_themselves() [io]
+    test.assert(vcerror.message(VcMalformedLine(3)) == "content line 3 has no property name or no colon")
+    test.assert(vcerror.message(VcUnbalanced("x")) == "the cards are not balanced: x")
+    test.assert(vcerror.message(VcBadValue("BDAY", "date", "abc")) == "BDAY does not hold a date: `abc`")
+    test.assert(vcerror.message(VcBadJson(7, "x")) == "the JSON is not well formed at byte 7: x")
+    test.assert(vcerror.message(VcBadJcard("x")) == "the JSON is not a jCard: x")
+    test.assert(vcerror.code(VcMalformedLine(1)) == "malformed-line")
+    test.assert(vcerror.code(VcUnbalanced("x")) == "unbalanced")
+    test.assert(vcerror.code(VcBadValue("a", "b", "c")) == "bad-value")
+    test.assert(vcerror.code(VcBadJson(0, "x")) == "bad-json")
+    test.assert(vcerror.code(VcBadJcard("x")) == "bad-jcard")
+
+@test
+fn test_parse_answers_the_first_card_or_the_fault() [io]
+    match vcard.parse("BEGIN:VCARD\nFN:x\n")
+        Err(e) => test.assert(vcerror.code(e) == "unbalanced")
+        Ok(_)  => test.fail("the card is never ended")
+    match vcard.parse("BEGIN:VCARD\nVERSION:4.0\nFN:A\nEND:VCARD\nBEGIN:VCARD\nFN:B\nEND:VCARD\n")
+        Err(e) => test.fail(e.message())
+        Ok(c)  => test.assert(c.props[0].value == "A")

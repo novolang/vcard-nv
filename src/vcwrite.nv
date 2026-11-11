@@ -1,0 +1,352 @@
+// vcwrite.nv — the vCard content line, written into a buffer the caller
+// sized.
+//
+// This is the second half of the part of the package that runs on a
+// microcontroller. A line is written a piece at a time: the group and
+// name, then the parameters, then the value, then the line end. Every
+// function is `@tier(embedded)` and allocates nothing of its own; the caller makes
+// the buffer once with `list.with_capacity` and a write that does not fit
+// leaves `ok` false in the writer state instead of growing it.
+//
+// FOLDING IS DONE AS THE BYTES GO IN, ON CHARACTER BOUNDARIES.  RFC 6350
+// section 3.2 asks for lines of at most 75 octets, folded by inserting a
+// line break and one space. A writer that counts octets and cuts where
+// the count runs out splits a multi-byte UTF-8 character, and the two
+// halves are not text in any encoding. This one reads the lead byte of
+// each character, knows how many octets it takes, and folds before it if
+// it would not fit. The continuation line begins with the space, which
+// counts toward its 75.
+//
+// THE STATE IS A STRUCT BECAUSE A COUNTER PASSED TO A CALLEE DOES NOT
+// COME BACK.  A `var` integer parameter written by a callee stays in the
+// callee; a field of a `var` struct is written through. `VcW` carries the
+// octet count of the line being written and whether everything so far
+// fitted.
+
+// The state of a write: the octets in the current physical line, the
+// fold width, and whether every byte so far fitted in the buffer.
+pub @value
+struct VcW
+    col: Int
+    width: Int
+    ok: Bool
+    legacy: Bool
+
+// A writer folding at 75 octets.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     println("${vcwrite.writer().width}")     // 75
+// ```
+pub @tier(embedded)
+fn writer() -> VcW
+    VcW { col: 0, width: 75, ok: true, legacy: false }
+
+// A writer folding at another width, for a caller reproducing another
+// system's output. A width under 4 is raised to 4, the room one UTF-8
+// character needs.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     println("${vcwrite.writer_at(100).width}")     // 100
+// ```
+pub @tier(embedded)
+fn writer_at(width: Int) -> VcW
+    let w = if width < 4
+        4
+    else
+        width
+    VcW { col: 0, width: w, ok: true, legacy: false }
+
+// A writer for a vCard 3.0 card: folding at 75 octets, and no RFC 6868
+// escapes in parameter values, which version 3.0 does not have.  A double
+// quote or a line feed in a parameter value is written as an apostrophe or
+// a space, since a 3.0 parameter has no way to hold either.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     println("${vcwrite.writer_30().legacy}")     // true
+// ```
+pub @tier(embedded)
+fn writer_30() -> VcW
+    VcW { col: 0, width: 75, ok: true, legacy: true }
+
+// The octets of the UTF-8 character that begins with `lead`.
+@tier(embedded)
+fn char_len(lead: Int) -> Int
+    if lead >= 240
+        4
+    elif lead >= 224
+        3
+    elif lead >= 192
+        2
+    else
+        1
+
+@tier(embedded)
+fn push(var out: [u8], var w: VcW, b: Int)
+    if not list.try_push(out, b as u8)
+        w.ok = false
+    w.col += 1
+
+// Start a continuation line if `room` octets do not fit on this one.
+@tier(embedded)
+fn fold_for(var out: [u8], var w: VcW, room: Int)
+    if w.col > 1 and w.col + room > w.width
+        push(var out, var w, 13)
+        push(var out, var w, 10)
+        w.col = 0
+        push(var out, var w, 32)
+
+// Write the bytes of `s`, folding at character boundaries.  The text is
+// written as it stands: use `put_text` for a value, which escapes it.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(32)
+//     var w = vcwrite.writer()
+//     vcwrite.put_raw(var out, var w, "FN")
+//     println("${list.len(out)}")     // 2
+// ```
+pub @tier(embedded)
+fn put_raw(var out: [u8], var w: VcW, s: Str)
+    var resume = 0
+    for i in 0..str.len(s)
+        if i >= resume
+            let b = str.byte_at_or(s, i, 0)
+            let n = char_len(b)
+            fold_for(var out, var w, n)
+            push(var out, var w, b)
+            // The continuation bytes of the character go in with it, so
+            // that a fold cannot fall between them.
+            for k in 1..n
+                push(var out, var w, str.byte_at_or(s, i + k, 0))
+            resume = i + n
+
+// Write a TEXT value (RFC 6350 section 3.4): a backslash, a semicolon
+// and a comma are escaped with a backslash, a line feed is written `\n`
+// and a carriage return is dropped.  An escape is written whole, so a fold
+// cannot separate the backslash from its character.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(32)
+//     var w = vcwrite.writer()
+//     vcwrite.put_text(var out, var w, "a,b")
+//     println("${list.len(out)}")     // 4
+// ```
+pub @tier(embedded)
+fn put_text(var out: [u8], var w: VcW, s: Str)
+    var resume = 0
+    for i in 0..str.len(s)
+        if i >= resume
+            let b = str.byte_at_or(s, i, 0)
+            let n = char_len(b)
+            if b == 92 or b == 59 or b == 44
+                fold_for(var out, var w, 2)
+                push(var out, var w, 92)
+                push(var out, var w, b)
+            elif b == 10
+                fold_for(var out, var w, 2)
+                push(var out, var w, 92)
+                push(var out, var w, 110)
+            elif b != 13
+                fold_for(var out, var w, n)
+                push(var out, var w, b)
+                for k in 1..n
+                    push(var out, var w, str.byte_at_or(s, i + k, 0))
+            resume = i + n
+
+// Write a decimal integer.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(16)
+//     var w = vcwrite.writer()
+//     vcwrite.put_int(var out, var w, -42)
+//     println("${list.len(out)}")     // 3
+// ```
+pub @tier(embedded)
+fn put_int(var out: [u8], var w: VcW, n: Int)
+    put_raw(var out, var w, str.from_int(n))
+
+// Begin a content line: the group and its dot when there is a group,
+// then the name.  The name is written as given; vCard names are
+// conventionally capitals.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(32)
+//     var w = vcwrite.writer()
+//     vcwrite.begin_line(var out, var w, "item1", "TEL")
+//     println("${list.len(out)}")     // 9
+// ```
+pub @tier(embedded)
+fn begin_line(var out: [u8], var w: VcW, group: Str, name: Str)
+    if str.len(group) > 0
+        put_raw(var out, var w, group)
+        put_raw(var out, var w, ".")
+    put_raw(var out, var w, name)
+
+// Whether a parameter value must be written in double quotes: it holds a
+// colon, a semicolon or a comma (RFC 6350 section 3.3).
+@tier(embedded)
+fn needs_quotes(s: Str) -> Bool
+    for i in 0..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b == 58 or b == 59 or b == 44
+            return true
+    false
+
+// Write the characters of a parameter value with the RFC 6868 escapes:
+// a caret is written `^^`, a line feed `^n` and a double quote `^'`.  A
+// legacy writer has no escapes to use: it writes an apostrophe for a
+// double quote and a space for a line feed, and a caret as it is.
+@tier(embedded)
+fn put_param_chars(var out: [u8], var w: VcW, s: Str)
+    var resume = 0
+    for i in 0..str.len(s)
+        if i >= resume
+            let b = str.byte_at_or(s, i, 0)
+            let n = char_len(b)
+            if w.legacy and (b == 10 or b == 34)
+                fold_for(var out, var w, 1)
+                let plain = if b == 10
+                    32
+                else
+                    39
+                push(var out, var w, plain)
+            elif not w.legacy and (b == 94 or b == 10 or b == 34)
+                fold_for(var out, var w, 2)
+                push(var out, var w, 94)
+                let code = if b == 94
+                    94
+                elif b == 10
+                    110
+                else
+                    39
+                push(var out, var w, code)
+            elif b != 13
+                fold_for(var out, var w, n)
+                push(var out, var w, b)
+                for k in 1..n
+                    push(var out, var w, str.byte_at_or(s, i + k, 0))
+            resume = i + n
+
+// Begin a parameter: `;NAME=`.  Items follow with `put_param_item`,
+// separated by `put_comma`.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(16)
+//     var w = vcwrite.writer()
+//     vcwrite.begin_param(var out, var w, "TYPE")
+//     println("${list.len(out)}")     // 6
+// ```
+pub @tier(embedded)
+fn begin_param(var out: [u8], var w: VcW, name: Str)
+    put_raw(var out, var w, ";")
+    put_raw(var out, var w, name)
+    put_raw(var out, var w, "=")
+
+// Write one value of a parameter.  It is quoted when it holds a colon, a
+// semicolon or a comma and encoded with RFC 6868, so a quote or a line
+// feed inside it cannot end the parameter early.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(16)
+//     var w = vcwrite.writer()
+//     vcwrite.put_param_item(var out, var w, "a,b")
+//     println("${list.len(out)}")     // 5
+// ```
+pub @tier(embedded)
+fn put_param_item(var out: [u8], var w: VcW, value: Str)
+    if needs_quotes(value)
+        put_raw(var out, var w, "\"")
+        put_param_chars(var out, var w, value)
+        put_raw(var out, var w, "\"")
+    else
+        put_param_chars(var out, var w, value)
+
+// Write the comma between two values of one parameter.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(4)
+//     var w = vcwrite.writer()
+//     vcwrite.put_comma(var out, var w)
+//     println("${list.len(out)}")     // 1
+// ```
+pub @tier(embedded)
+fn put_comma(var out: [u8], var w: VcW)
+    put_raw(var out, var w, ",")
+
+// Write one parameter with one value: `;NAME=value`.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(32)
+//     var w = vcwrite.writer()
+//     vcwrite.put_param(var out, var w, "TYPE", "work")
+//     println("${list.len(out)}")     // 10
+// ```
+pub @tier(embedded)
+fn put_param(var out: [u8], var w: VcW, name: Str, value: Str)
+    begin_param(var out, var w, name)
+    put_param_item(var out, var w, value)
+
+// Write the colon that ends the parameters and begins the value.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(8)
+//     var w = vcwrite.writer()
+//     vcwrite.begin_value(var out, var w)
+//     println("${list.len(out)}")     // 1
+// ```
+pub @tier(embedded)
+fn begin_value(var out: [u8], var w: VcW)
+    put_raw(var out, var w, ":")
+
+// End the line: a carriage return and a line feed, and the next line
+// starts at column zero.
+//
+// ```novo
+// use vcwrite
+//
+// fn main() [io]
+//     var out: [u8] = list.with_capacity(8)
+//     var w = vcwrite.writer()
+//     vcwrite.end_line(var out, var w)
+//     println("${list.len(out)}")     // 2
+// ```
+pub @tier(embedded)
+fn end_line(var out: [u8], var w: VcW)
+    push(var out, var w, 13)
+    push(var out, var w, 10)
+    w.col = 0

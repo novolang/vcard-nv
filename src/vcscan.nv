@@ -1,0 +1,568 @@
+// vcscan.nv — the vCard content line, read from bytes the caller holds.
+//
+// This is the part of the package that runs on a microcontroller.  Every
+// function is `@tier(embedded)`: it reads a `[u8]` the caller filled as
+// the bytes arrived, finds the content lines in it, and copies the pieces
+// of a line into a `[u8]` the caller sized with `list.with_capacity`.
+// It loops over a bound it can see and answers with numbers and `@value`
+// structs.  Two functions take scratch space from the arena for the
+// length of one call, sized by the line they read: `copy_text`, which
+// unescapes a copy of the value, and `param_has`, which copies a
+// parameter's name and value to compare them.  Every other function
+// allocates nothing.
+//
+// A CONTENT LINE IS FOUND IN PLACE.  RFC 6350 section 3.2 folds a long
+// line by inserting a line break and one space or tab, so the bytes of
+// one logical line are not contiguous. `next_line` does not move them: it
+// answers where the line's parts begin and end as offsets into the
+// caller's buffer, and every copying function skips the folds as it goes.
+// A device that has only the buffer it received into therefore needs no
+// second buffer to unfold into.
+//
+// THE SPANS INCLUDE THE FOLDS THEY CONTAIN.  An offset is a position in
+// the raw bytes. The length of a part is not `end - start` unless the
+// line was never folded; copy it and count what was copied.
+//
+// A LINE THAT IS NOT A CONTENT LINE IS REPORTED, NOT SKIPPED.  `found`
+// says a line exists and `valid` says it has a name and a colon, so a
+// reader can count the garbage in a file and still reach the cards after
+// it. `next` is the offset to resume from either way.
+//
+// Case is not changed in the buffer. Names are compared with `name_is`,
+// which ignores case, and parameter values are compared with `param_has`.
+
+// A content line located in a buffer.  `start` is the first byte; the
+// group (when `group_end` is not -1) is `start..group_end` and the name
+// begins after it; the name ends at `name_end`, the parameters run to
+// `colon`, the value is `value_start..end`, and `next` is where the
+// following line begins.
+pub @value
+struct VcLine
+    found: Bool
+    valid: Bool
+    start: Int
+    group_end: Int
+    name_start: Int
+    name_end: Int
+    colon: Int
+    value_start: Int
+    end: Int
+    next: Int
+
+// The content line that begins at or after `at`, blank lines skipped.
+// A line ends at a CRLF or a bare LF that is not followed by a space or a
+// horizontal tab.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("FN:Ann\r\nEND:VCARD\r\n"))
+//     let line = vcscan.next_line(src, 0)
+//     println("${line.valid} ${line.value_start} ${line.end}")     // true 3 6
+// ```
+pub @tier(embedded)
+fn next_line(src: [u8], at: Int) -> VcLine
+    let n = list.len(src)
+    var start = at
+    // Blank lines are skipped: a CR or LF before the first byte of a line.
+    for k in at..n
+        if start == k and (src[k] == 13 or src[k] == 10)
+            start = k + 1
+    if start >= n
+        return VcLine { found: false, valid: false, start: n, group_end: -1, name_start: n,
+                        name_end: -1, colon: -1, value_start: n, end: n, next: n }
+    var group_end = -1
+    var name_end = -1
+    var colon = -1
+    var end = n
+    var next = n
+    var quoted = false
+    var resume = start
+    var done = false
+    for i in start..n
+        if not done and i >= resume
+            let b = src[i] as Int
+            if b == 13 or b == 10
+                // A fold: CRLF or LF followed by a space or a tab.
+                var after = i + 1
+                if b == 13 and i + 1 < n and src[i + 1] == 10
+                    after = i + 2
+                if after < n and (src[after] == 32 or src[after] == 9)
+                    resume = after + 1
+                else
+                    end = i
+                    next = after
+                    done = true
+            elif colon < 0
+                if b == 34
+                    quoted = not quoted
+                elif not quoted and b == 59 and name_end < 0
+                    name_end = i
+                elif not quoted and b == 58
+                    colon = i
+                    if name_end < 0
+                        name_end = i
+                elif b == 46 and name_end < 0 and group_end < 0
+                    group_end = i
+    let name_start = if group_end >= 0
+        group_end + 1
+    else
+        start
+    let ok = colon >= 0 and name_end > name_start
+    VcLine { found: true, valid: ok, start: start, group_end: group_end, name_start: name_start,
+             name_end: name_end, colon: colon, value_start: colon + 1, end: end, next: next }
+
+// Whether a byte begins a fold at `i`, and where the line continues if
+// it does: the offset after the break and its one space or tab, or -1.
+@tier(embedded)
+fn fold_end(src: [u8], i: Int) -> Int
+    let n = list.len(src)
+    var after = i + 1
+    if src[i] == 13 and i + 1 < n and src[i + 1] == 10
+        after = i + 2
+    if (src[i] == 13 or src[i] == 10) and after < n and (src[after] == 32 or src[after] == 9)
+        return after + 1
+    -1
+
+// Copy the bytes `from..to` into `dst`, folds removed.  `false` when
+// `dst` is full; what fitted is in it.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("NOTE:ab\r\n cd"))
+//     var dst: [u8] = list.with_capacity(16)
+//     let ok = vcscan.copy_range(src, 5, 12, var dst)
+//     println("${ok} ${list.len(dst)}")     // true 4
+// ```
+pub @tier(embedded)
+fn copy_range(src: [u8], from: Int, to: Int, var dst: [u8]) -> Bool
+    var resume = from
+    for i in from..to
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            elif not list.try_push(dst, src[i])
+                return false
+    true
+
+// Whether the property name is `want`, ignoring case and any folds in
+// it. `want` is spelled in capitals.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("fn:Ann\r\n"))
+//     println("${vcscan.name_is(src, vcscan.next_line(src, 0), "FN")}")     // true
+// ```
+pub @tier(embedded)
+fn name_is(src: [u8], line: VcLine, want: Str) -> Bool
+    var matched = 0
+    var resume = line.name_start
+    for i in line.name_start..line.name_end
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            else
+                var b = src[i] as Int
+                if b >= 97 and b <= 122
+                    b = b - 32
+                if b != str.byte_at_or(want, matched, -1)
+                    return false
+                matched += 1
+    matched == str.len(want)
+
+// Copy the value of a line, still escaped, folds removed.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("NOTE:a\\nb\r\n"))
+//     var dst: [u8] = list.with_capacity(16)
+//     let ok = vcscan.copy_value(src, vcscan.next_line(src, 0), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 4
+// ```
+pub @tier(embedded)
+fn copy_value(src: [u8], line: VcLine, var dst: [u8]) -> Bool
+    copy_range(src, line.value_start, line.end, var dst)
+
+// Copy the group of a line, or nothing when it has none.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("item1.TEL:555\r\n"))
+//     var dst: [u8] = list.with_capacity(8)
+//     let ok = vcscan.copy_group(src, vcscan.next_line(src, 0), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 5
+// ```
+pub @tier(embedded)
+fn copy_group(src: [u8], line: VcLine, var dst: [u8]) -> Bool
+    if line.group_end < 0
+        return true
+    copy_range(src, line.start, line.group_end, var dst)
+
+// Copy the name of a line, in capitals.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("fn:Ann\r\n"))
+//     var dst: [u8] = list.with_capacity(8)
+//     let ok = vcscan.copy_name(src, vcscan.next_line(src, 0), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 2
+// ```
+pub @tier(embedded)
+fn copy_name(src: [u8], line: VcLine, var dst: [u8]) -> Bool
+    var resume = line.name_start
+    for i in line.name_start..line.name_end
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            else
+                var b = src[i] as Int
+                if b >= 97 and b <= 122
+                    b = b - 32
+                if not list.try_push(dst, b as u8)
+                    return false
+    true
+
+// ── Escaping and splitting values ────────────────────────────────────
+
+// Copy `buf[from..to]` into `dst` with the escapes of RFC 6350 section
+// 3.4 removed: a backslash makes the next byte literal, and `\n` or `\N`
+// is a line feed.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("a\\,b\\nc"))
+//     var dst: [u8] = list.with_capacity(16)
+//     let ok = vcscan.unescape_range(src, 0, list.len(src), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 5
+// ```
+pub @tier(embedded)
+fn unescape_range(buf: [u8], from: Int, to: Int, var dst: [u8]) -> Bool
+    var resume = from
+    for i in from..to
+        if i >= resume
+            if buf[i] == 92 and i + 1 < to
+                let c = buf[i + 1] as Int
+                resume = i + 2
+                let out = if c == 110 or c == 78
+                    10
+                else
+                    c
+                if not list.try_push(dst, out as u8)
+                    return false
+            elif not list.try_push(dst, buf[i])
+                return false
+    true
+
+// Copy the value of a line into `dst` as text: unfolded and unescaped.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("NOTE:a\\nb\r\n"))
+//     var dst: [u8] = list.with_capacity(16)
+//     let ok = vcscan.copy_text(src, vcscan.next_line(src, 0), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 3
+// ```
+pub @tier(embedded)
+fn copy_text(src: [u8], line: VcLine, var dst: [u8]) -> Bool
+    // The raw copy is sized to hold the whole value, so it always fits.
+    var raw: [u8] = list.with_capacity(line.end - line.value_start + 1)
+    let copied = copy_range(src, line.value_start, line.end, var raw)
+    unescape_range(raw, 0, list.len(raw), var dst)
+
+// How many parts `buf` has when it is cut at the unescaped `sep` byte:
+// a value with no separator has one.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let buf = bytes.to_byte_list(bytes.from_str("a;b\\;c;"))
+//     println("${vcscan.part_count(buf, 59)}")     // 3
+// ```
+pub @tier(embedded)
+fn part_count(buf: [u8], sep: Int) -> Int
+    var count = 1
+    var resume = 0
+    for i in 0..list.len(buf)
+        if i >= resume
+            if buf[i] == 92
+                resume = i + 2
+            elif buf[i] == sep
+                count += 1
+    count
+
+// Copy part `k` of `buf` (cut at the unescaped `sep`) into `dst`.  The
+// part is copied as it stands, escapes included, so a structured value
+// can be cut a second time. `false` when `dst` is full or there is no
+// part `k`.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let buf = bytes.to_byte_list(bytes.from_str("a;b\\;c;"))
+//     var dst: [u8] = list.with_capacity(8)
+//     let ok = vcscan.copy_part(buf, 59, 1, var dst)
+//     println("${ok} ${list.len(dst)}")     // true 4
+// ```
+pub @tier(embedded)
+fn copy_part(buf: [u8], sep: Int, k: Int, var dst: [u8]) -> Bool
+    if k >= part_count(buf, sep)
+        return false
+    var index = 0
+    var resume = 0
+    for i in 0..list.len(buf)
+        if i >= resume
+            if buf[i] == 92
+                resume = i + 2
+                if index == k
+                    if not list.try_push(dst, buf[i])
+                        return false
+                    if i + 1 < list.len(buf) and not list.try_push(dst, buf[i + 1])
+                        return false
+            elif buf[i] == sep
+                index += 1
+            elif index == k and not list.try_push(dst, buf[i])
+                return false
+    true
+
+// ── Parameters ───────────────────────────────────────────────────────
+
+// How many parameters a line has.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("TEL;TYPE=work;PREF=1:555\r\n"))
+//     println("${vcscan.param_count(src, vcscan.next_line(src, 0))}")     // 2
+// ```
+pub @tier(embedded)
+fn param_count(src: [u8], line: VcLine) -> Int
+    if line.colon <= line.name_end
+        return 0
+    var count = 0
+    var quoted = false
+    var resume = line.name_end
+    for i in line.name_end..line.colon
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            elif src[i] == 34
+                quoted = not quoted
+            elif src[i] == 59 and not quoted
+                count += 1
+    count
+
+// The span of parameter `k` of a line (`0` is the first): the offsets of
+// the byte after its `;` and of its end, as `lo` and `hi`.  `lo` is -1
+// when there is no such parameter.
+pub @value
+struct VcSpan
+    lo: Int
+    hi: Int
+
+// Locate parameter `k` of a line.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("TEL;TYPE=work;PREF=1:555\r\n"))
+//     let s = vcscan.param_span(src, vcscan.next_line(src, 0), 1)
+//     println("${s.lo} ${s.hi}")     // 13 19
+// ```
+pub @tier(embedded)
+fn param_span(src: [u8], line: VcLine, k: Int) -> VcSpan
+    var seen = 0
+    var lo = -1
+    var hi = -1
+    var quoted = false
+    var resume = line.name_end
+    for i in line.name_end..line.colon
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            elif src[i] == 34
+                quoted = not quoted
+            elif src[i] == 59 and not quoted
+                if lo >= 0 and hi < 0
+                    hi = i
+                if seen == k
+                    lo = i + 1
+                seen += 1
+    if lo >= 0 and hi < 0
+        hi = line.colon
+    VcSpan { lo: lo, hi: hi }
+
+// Where the value of a parameter begins: after the `=` outside quotes, or
+// at the start of the text when there is none (a vCard 3.0 `TEL;WORK:`).
+@tier(embedded)
+fn value_from(src: [u8], span: VcSpan) -> Int
+    var quoted = false
+    for i in span.lo..span.hi
+        if src[i] == 34
+            quoted = not quoted
+        elif src[i] == 61 and not quoted
+            return i + 1
+    span.lo
+
+// Copy `from..to` of a parameter, decoded: folds removed, double quotes
+// removed, and the RFC 6868 escapes `^n`, `^^` and `^'` turned into a line
+// feed, a caret and a double quote. `legacy` is true for a vCard 3.0
+// card, which has no such escapes.
+@tier(embedded)
+fn copy_decoded(src: [u8], from: Int, to: Int, legacy: Bool, var dst: [u8]) -> Bool
+    var resume = from
+    for i in from..to
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            elif src[i] == 34
+                resume = i + 1
+            elif src[i] == 94 and i + 1 < to and not legacy
+                let c = src[i + 1] as Int
+                let out = if c == 110
+                    10
+                elif c == 39
+                    34
+                else
+                    c
+                if c == 110 or c == 94 or c == 39
+                    resume = i + 2
+                    if not list.try_push(dst, out as u8)
+                        return false
+                elif not list.try_push(dst, src[i])
+                    return false
+            elif not list.try_push(dst, src[i])
+                return false
+    true
+
+// Copy a parameter's value, decoded.  The value of a parameter
+// written without a name, as vCard 3.0 writes `TEL;WORK:`, is the whole
+// text. `legacy` is true for a vCard 3.0 card, which has no RFC 6868
+// escapes: a caret is then an ordinary character.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("ADR;LABEL=\"a^nb\":;;\r\n"))
+//     let line = vcscan.next_line(src, 0)
+//     var dst: [u8] = list.with_capacity(16)
+//     let ok = vcscan.copy_param_value(src, vcscan.param_span(src, line, 0), false, var dst)
+//     println("${ok} ${list.len(dst)}")     // true 3
+// ```
+pub @tier(embedded)
+fn copy_param_value(src: [u8], span: VcSpan, legacy: Bool, var dst: [u8]) -> Bool
+    if span.lo < 0
+        return false
+    copy_decoded(src, value_from(src, span), span.hi, legacy, var dst)
+
+// Copy a parameter's name, in capitals.  A parameter written without a
+// name (`TEL;WORK:`) has the name `TYPE`, which is what vCard 3.0 means
+// by it.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("TEL;work:555\r\n"))
+//     var dst: [u8] = list.with_capacity(8)
+//     let ok = vcscan.copy_param_name(src, vcscan.param_span(src, vcscan.next_line(src, 0), 0), var dst)
+//     println("${ok} ${list.len(dst)}")     // true 4
+// ```
+pub @tier(embedded)
+fn copy_param_name(src: [u8], span: VcSpan, var dst: [u8]) -> Bool
+    if span.lo < 0
+        return false
+    var eq = -1
+    var quoted = false
+    for i in span.lo..span.hi
+        if eq < 0
+            if src[i] == 34
+                quoted = not quoted
+            elif src[i] == 61 and not quoted
+                eq = i
+    if eq < 0
+        return list.try_push(dst, 84) and list.try_push(dst, 89) and list.try_push(dst, 80)
+            and list.try_push(dst, 69)
+    var resume = span.lo
+    for i in span.lo..eq
+        if i >= resume
+            let f = fold_end(src, i)
+            if f >= 0
+                resume = f
+            else
+                var b = src[i] as Int
+                if b >= 97 and b <= 122
+                    b = b - 32
+                if not list.try_push(dst, b as u8)
+                    return false
+    true
+
+// Whether the line has a parameter named `name` (in capitals) whose
+// comma-separated values include `want`, ignoring case.  `TYPE=work` is
+// found by `param_has(src, line, "TYPE", "WORK")`, and so is the vCard 3.0
+// spelling `TEL;WORK:`.
+//
+// ```novo
+// use vcscan
+//
+// fn main() [io]
+//     let src = bytes.to_byte_list(bytes.from_str("TEL;TYPE=\"work,voice\":555\r\n"))
+//     println("${vcscan.param_has(src, vcscan.next_line(src, 0), "TYPE", "VOICE")}")     // true
+// ```
+pub @tier(embedded)
+fn param_has(src: [u8], line: VcLine, name: Str, want: Str) -> Bool
+    let n = param_count(src, line)
+    for k in 0..n
+        let span = param_span(src, line, k)
+        var pname: [u8] = list.with_capacity(span.hi - span.lo + 5)
+        var pvalue: [u8] = list.with_capacity(span.hi - span.lo + 1)
+        let named = copy_param_name(src, span, var pname)
+        let valued = copy_param_value(src, span, false, var pvalue)
+        if bytes_eq_ci(pname, name)
+            for j in 0..part_count(pvalue, 44)
+                var item: [u8] = list.with_capacity(list.len(pvalue) + 1)
+                let copied = copy_part(pvalue, 44, j, var item)
+                if bytes_eq_ci(item, want)
+                    return true
+    false
+
+// Whether a buffer equals a string, ignoring ASCII case.
+@tier(embedded)
+fn bytes_eq_ci(buf: [u8], s: Str) -> Bool
+    if list.len(buf) != str.len(s)
+        return false
+    for i in 0..list.len(buf)
+        var a = buf[i] as Int
+        var b = str.byte_at_or(s, i, 0)
+        if a >= 97 and a <= 122
+            a = a - 32
+        if b >= 97 and b <= 122
+            b = b - 32
+        if a != b
+            return false
+    true

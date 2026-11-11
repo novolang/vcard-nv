@@ -1,0 +1,47 @@
+[package]
+name        = "vcard-nv"
+license     = "Apache-2.0"
+version     = "0.1.0"
+description = "vCard 4.0 (RFC 6350) and 3.0 (RFC 2426) content lines read from bytes the caller holds and written into a buffer the caller sizes, on a microcontroller as well as a host; the properties as structured and typed values, the parameter encoding of RFC 6868, and the JSON form of RFC 7095."
+
+# `license` sits immediately after the name, before any value that could
+# contain a square bracket.  The publish reads it with a pattern that
+# stops at the first `[`.
+
+stability   = "experimental"
+
+# `core`, and every row is `[]`.  A contact arrives as bytes the caller
+# read from a file, a socket or a radio and leaves as bytes the caller
+# writes; nothing here opens either.
+#
+# The package has two halves.  `vcscan` and `vcwrite` are the content
+# line: they read and write a `[u8]` the caller owns, allocate nothing
+# and are `@tier(embedded)`, and `tests/embedded_probe.nv` is a firmware
+# program that links them for a Cortex-M as part of the package's
+# checks.  The other modules (`vcard`, `vcvalue`, `vcjson` and `vcjcard`)
+# hold a whole card as strings and lists and need a heap that grows.
+# They perform nothing, so their budget is `core`; `host_modules` names
+# them so that the probe is built without them, since one function above
+# the embedded tier anywhere in a compilation unit fails the device
+# link whether or not the firmware calls it.
+layer        = "core"
+host_modules = ["vcard", "vcvalue", "vcjson", "vcjcard", "vcerror"]
+
+category    = "data"
+
+tags        = ["vcard", "contacts", "rfc6350", "rfc2426", "rfc6868", "rfc7095", "jcard", "embedded", "no-alloc", "addressbook"]
+repository  = "https://github.com/novolang/vcard-nv"
+maintainers = ["novo-lang"]
+novo        = ">= 0.24.1"
+
+# A library: no `main`, so `novo pkg build` type-checks and
+# effect-checks every module under `src/` and writes no binary.
+
+[docs.pages]
+"README.md" = "Read and write a contact card on a host or on a microcontroller, in vCard and in JSON"
+
+[dependencies]
+# NONE.  The JSON of RFC 7095 is a small subset of the language (arrays,
+# objects, strings, numbers and the two constants) and is written here
+# so that the package keeps no dependency a device build would have to
+# resolve.

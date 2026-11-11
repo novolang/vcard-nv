@@ -1,0 +1,163 @@
+// tests/embedded_probe.nv — this package's device claim, as a program that
+// either builds for a Cortex-M or does not.
+//
+// THE CONSUMER IS A BADGE OR A TAG that holds one contact and hands it to
+// a phone: it writes its owner's card into a buffer and sends the bytes,
+// and it reads a card the phone sends back and takes the name and the
+// telephone number out of it. Both halves are `vcscan` and `vcwrite`,
+// which work in the buffers the caller makes, apart from the scratch
+// space `copy_text` and `param_has` take for the length of one call.
+//
+// What this program does is the round trip of that exchange. It writes a
+// card with a group, parameters, an escaped value, a folded line and a
+// multi-byte name, reads it back, and counts how many things it found
+// where they were put.
+//
+// WHAT IS NOT HERE, AND WHY. `vcard`, `vcvalue`, `vcjson`, `vcjcard` and
+// `vcerror` are not, because a whole card held as strings and lists
+// needs a heap that grows, and `host_modules` in the manifest keeps them
+// out of a device build.
+
+use std.list
+use std.str
+use vcscan
+use vcwrite
+
+// Load a string's bytes into a buffer, as a device does as they arrive.
+@tier(embedded)
+fn load(s: Str, var buf: [u8])
+    for i in 0..str.len(s)
+        let ok = list.try_push(buf, str.byte_at_or(s, i, 0) as u8)
+
+// Whether the buffer holds exactly the bytes of `s`.
+@tier(embedded)
+fn holds(buf: [u8], s: Str) -> Bool
+    if list.len(buf) != str.len(s)
+        return false
+    for i in 0..list.len(buf)
+        if buf[i] != str.byte_at_or(s, i, 0)
+            return false
+    true
+
+// The card is written, read back, and checked; each check adds one.
+@tier(embedded)
+fn score() -> Int
+    var n = 0
+    var out: [u8] = list.with_capacity(600)
+    var w = vcwrite.writer()
+
+    vcwrite.put_raw(var out, var w, "BEGIN:VCARD")
+    vcwrite.end_line(var out, var w)
+    vcwrite.put_raw(var out, var w, "VERSION:4.0")
+    vcwrite.end_line(var out, var w)
+
+    // A name with a multi-byte character, and a value with a comma.
+    vcwrite.begin_line(var out, var w, "", "FN")
+    vcwrite.begin_value(var out, var w)
+    vcwrite.put_text(var out, var w, "Søren Kierkegaard, Esq.")
+    vcwrite.end_line(var out, var w)
+
+    // A grouped telephone number with a quoted parameter.
+    vcwrite.begin_line(var out, var w, "item1", "TEL")
+    vcwrite.put_param(var out, var w, "TYPE", "work,voice")
+    vcwrite.put_param(var out, var w, "PREF", "1")
+    vcwrite.begin_value(var out, var w)
+    vcwrite.put_raw(var out, var w, "tel:+45-555-0100")
+    vcwrite.end_line(var out, var w)
+
+    // A note long enough to fold, with a line feed in it.
+    vcwrite.begin_line(var out, var w, "", "NOTE")
+    vcwrite.begin_value(var out, var w)
+    vcwrite.put_text(var out, var w, "Sidste punkt:\nmøde med kollegerne om morgenen og igen om aftenen")
+    vcwrite.end_line(var out, var w)
+
+    vcwrite.put_raw(var out, var w, "END:VCARD")
+    vcwrite.end_line(var out, var w)
+    if w.ok
+        n += 1
+
+    // Nothing is longer than 75 octets, and a fold did not split a
+    // character: the lines, read back, are the lines written.
+    let first = vcscan.next_line(out, 0)
+    if first.valid and vcscan.name_is(out, first, "BEGIN")
+        n += 1
+    let version = vcscan.next_line(out, first.next)
+    if vcscan.name_is(out, version, "VERSION")
+        n += 1
+
+    let fnline = vcscan.next_line(out, version.next)
+    var name: [u8] = list.with_capacity(64)
+    if vcscan.name_is(out, fnline, "FN") and vcscan.copy_text(out, fnline, var name)
+        n += 1
+    if holds(name, "Søren Kierkegaard, Esq.")
+        n += 1
+
+    let tel = vcscan.next_line(out, fnline.next)
+    var group: [u8] = list.with_capacity(8)
+    if vcscan.copy_group(out, tel, var group) and holds(group, "item1")
+        n += 1
+    if vcscan.name_is(out, tel, "TEL")
+        n += 1
+    if vcscan.param_count(out, tel) == 2
+        n += 1
+    if vcscan.param_has(out, tel, "TYPE", "voice") and vcscan.param_has(out, tel, "TYPE", "WORK")
+        n += 1
+    if vcscan.param_has(out, tel, "TYPE", "home") == false
+        n += 1
+    var number: [u8] = list.with_capacity(32)
+    if vcscan.copy_value(out, tel, var number) and holds(number, "tel:+45-555-0100")
+        n += 1
+
+    let note = vcscan.next_line(out, tel.next)
+    var text: [u8] = list.with_capacity(128)
+    if vcscan.copy_text(out, note, var text)
+        n += 1
+    if holds(text, "Sidste punkt:\nmøde med kollegerne om morgenen og igen om aftenen")
+        n += 1
+
+    let last = vcscan.next_line(out, note.next)
+    if vcscan.name_is(out, last, "END")
+        n += 1
+    if vcscan.next_line(out, last.next).found == false
+        n += 1
+
+    // A card received from the phone, folded where the sender chose and
+    // with a vCard 3.0 style parameter.
+    var recv: [u8] = list.with_capacity(128)
+    load("BEGIN:VCARD\r\nVERSION:3.0\r\nTEL;WORK;VOICE:+1 55\r\n 5 0100\r\nN:Doe;Jo\\;hn;;;\r\nEND:VCARD\r\n",
+        var recv)
+    let r0 = vcscan.next_line(recv, 0)
+    let r1 = vcscan.next_line(recv, r0.next)
+    let r2 = vcscan.next_line(recv, r1.next)
+    var phone: [u8] = list.with_capacity(32)
+    if vcscan.copy_value(recv, r2, var phone) and holds(phone, "+1 555 0100")
+        n += 1
+    if vcscan.param_has(recv, r2, "TYPE", "voice")
+        n += 1
+    let r3 = vcscan.next_line(recv, r2.next)
+    var raw: [u8] = list.with_capacity(32)
+    var given: [u8] = list.with_capacity(32)
+    var part: [u8] = list.with_capacity(32)
+    if vcscan.copy_value(recv, r3, var raw) and vcscan.part_count(raw, 59) == 5
+        n += 1
+    if vcscan.copy_part(raw, 59, 1, var given) and vcscan.unescape_range(given, 0, list.len(given), var part)
+        n += 1
+    if holds(part, "Jo;hn")
+        n += 1
+    n
+
+// The number of checks in `score`.
+const EXPECTED = 20
+
+@tier(rt)
+fn main() [hw]
+    bsp.board.init()
+    let n = score()
+    if n == EXPECTED
+        hal.uart.write("PASS: vcard-embedded\n")
+    else
+        hal.uart.write("FAIL: vcard-embedded score=")
+        hal.uart.write(str.from_int(n))
+        hal.uart.write("\n")
+    loop
+        hal.timer.delay_ms(1000)

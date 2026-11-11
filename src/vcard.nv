@@ -1,0 +1,395 @@
+// vcard.nv — a whole card, in both directions, over `vcscan` and
+// `vcwrite`.
+//
+// A vCard here is a version and a list of properties. A property is a
+// group, a name, its parameters and its value, and THE VALUE IS KEPT AS
+// IT WAS WRITTEN: unfolded, and still escaped. Turning it into text, a
+// list or a date needs to know which property it belongs to, which is
+// `vcvalue`'s job, and keeping the raw text is what makes a card read and
+// written again come back byte for byte equal in everything but its
+// folds and the case of its names.
+//
+// BOTH VERSIONS, ONE MODEL. vCard 3.0 (RFC 2426) and 4.0 (RFC 6350) have
+// the same content line. What differs is read at the edges: a 3.0
+// parameter may be written without a name (`TEL;WORK;VOICE:`), which is
+// read as `TYPE=WORK,VOICE`; a 3.0 card has no RFC 6868 escapes, so a
+// caret in a parameter value is a caret; and the `CHARSET` and `ENCODING`
+// parameters of 3.0 are ordinary parameters here, kept as written.
+//
+// THE CARD IS READ THROUGH THE EMBEDDED SCANNER. The text is copied once
+// into a byte list and `vcscan` finds every line, group, name, parameter
+// and value in it, so the host reader and the device reader are one
+// implementation, and a fault in one is a fault in both.
+
+use vcerror
+use vcscan
+use vcwrite
+
+// One parameter: the name in capitals and its values, unquoted and
+// decoded.
+pub struct VcParam
+    name: Str
+    values: [Str]
+
+// One property. `group` is empty when there is none, `name` is in
+// capitals, and `value` is the raw text after the colon.
+pub struct VcProp
+    group: Str
+    name: Str
+    params: [VcParam]
+    value: Str
+
+// One card. `version` is `3.0`, `4.0` or whatever the card said; it is
+// empty for a card that had no `VERSION` line, and such a card is
+// written as 4.0.
+pub struct VCard
+    version: Str
+    props: [VcProp]
+
+// The text of a byte list.
+fn str_of(buf: [u8]) -> Str
+    bytes.to_str(bytes.from_byte_list(buf))
+
+// The parameters whose value is a comma-separated list of values.
+fn is_list_param(name: Str) -> Bool
+    name == "TYPE" or name == "PID" or name == "SORT-AS"
+
+fn read_param(src: [u8], line: VcLine, k: Int, legacy: Bool) -> VcParam
+    let span = vcscan.param_span(src, line, k)
+    var name: [u8] = list.with_capacity(span.hi - span.lo + 5)
+    var value: [u8] = list.with_capacity(span.hi - span.lo + 1)
+    let a = vcscan.copy_param_name(src, span, var name)
+    let b = vcscan.copy_param_value(src, span, legacy, var value)
+    let n = str_of(name)
+    let v = str_of(value)
+    // A list parameter is cut at every comma, quoted or not: RFC 6350
+    // writes `TYPE="work,voice"` for two values, and RFC 7095's example
+    // turns `SORT-AS="Harten,Rene"` into two.  A value that has a comma
+    // of its own therefore cannot be a member of a list parameter.
+    if is_list_param(n)
+        VcParam { name: n, values: str.split(v, ",") }
+    else
+        VcParam { name: n, values: [v] }
+
+fn read_prop(src: [u8], line: VcLine, legacy: Bool) -> VcProp
+    let room = line.end - line.start + 4
+    var group: [u8] = list.with_capacity(room)
+    var name: [u8] = list.with_capacity(room)
+    var value: [u8] = list.with_capacity(room)
+    let a = vcscan.copy_group(src, line, var group)
+    let b = vcscan.copy_name(src, line, var name)
+    let c = vcscan.copy_value(src, line, var value)
+    var params: [VcParam] = []
+    for k in 0..vcscan.param_count(src, line)
+        list.push(params, read_param(src, line, k, legacy))
+    VcProp { group: str_of(group), name: str_of(name), params: params, value: str_of(value) }
+
+// Read every card in a text.  Lines may end in CRLF or LF and may be
+// folded; blank lines between cards are fine.  A line that is not a
+// content line, a card that is not closed, or a property outside a card
+// is refused.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     match vcard.parse_all("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ann\r\nEND:VCARD\r\n")
+//         Ok(cards) => println("${list.len(cards)} ${cards[0].version}")     // 1 4.0
+//         Err(e)    => println(e.message())
+// ```
+pub fn parse_all(text: Str) -> Result<[VCard], VcError> []
+    let src = bytes.to_byte_list(bytes.from_str(text))
+    var cards: [VCard] = []
+    var props: [VcProp] = []
+    var version = ""
+    var inside = false
+    var at = 0
+    var number = 0
+    while true
+        let line = vcscan.next_line(src, at)
+        if not line.found
+            break
+        at = line.next
+        number += 1
+        if not line.valid
+            return Err(VcMalformedLine(number))
+        let prop = read_prop(src, line, version == "3.0")
+        let value = str.upper(str.trim(prop.value))
+        if prop.name == "BEGIN" and prop.group == ""
+            if inside
+                return Err(VcUnbalanced("a BEGIN inside a card"))
+            if value != "VCARD"
+                return Err(VcUnbalanced("a BEGIN of ${prop.value}, which is not a vCard"))
+            inside = true
+            props = []
+            version = ""
+        elif not inside
+            return Err(VcUnbalanced("${prop.name} is outside a card"))
+        elif prop.name == "END" and prop.group == ""
+            if value != "VCARD"
+                return Err(VcUnbalanced("an END of ${prop.value}, which is not a vCard"))
+            list.push(cards, VCard { version: version, props: props })
+            inside = false
+        elif prop.name == "VERSION" and prop.group == ""
+            version = str.trim(prop.value)
+        else
+            list.push(props, prop)
+    if inside
+        return Err(VcUnbalanced("a card is never ended"))
+    Ok(cards)
+
+// Read the first card in a text.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     match vcard.parse("BEGIN:VCARD\nVERSION:3.0\nFN:Ann\nEND:VCARD\n")
+//         Ok(c)  => println(c.version)     // 3.0
+//         Err(e) => println(e.message())
+// ```
+pub fn parse(text: Str) -> Result<VCard, VcError> []
+    match parse_all(text)
+        Err(e)    => Err(e)
+        Ok(cards) =>
+            if list.len(cards) == 0
+                Err(VcUnbalanced("there is no card in the text"))
+            else
+                Ok(cards[0])
+
+// ── Writing ──────────────────────────────────────────────────────────
+
+fn write_prop(var out: [u8], var w: VcW, p: VcProp)
+    vcwrite.begin_line(var out, var w, p.group, p.name)
+    for param in p.params
+        vcwrite.begin_param(var out, var w, param.name)
+        var first = true
+        for v in param.values
+            if not first
+                vcwrite.put_comma(var out, var w)
+            vcwrite.put_param_item(var out, var w, v)
+            first = false
+    vcwrite.begin_value(var out, var w)
+    vcwrite.put_raw(var out, var w, p.value)
+    vcwrite.end_line(var out, var w)
+
+// An upper bound on the octets a property takes, folds and escapes
+// included.
+fn bound_of(p: VcProp) -> Int
+    var n = 3 * (str.len(p.group) + str.len(p.name) + str.len(p.value)) + 16
+    for param in p.params
+        n += 3 * str.len(param.name) + 8
+        for v in param.values
+            n += 3 * str.len(v) + 4
+    n
+
+// Write a card as CRLF-terminated lines folded at 75 octets.  The
+// version is written first; a card with none is written as 4.0, and
+// a 3.0 card is written without RFC 6868 escapes.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let c = VCard { version: "4.0", props: [vcard.text_prop("FN", "Ann, B")] }
+//     print(vcard.write(c))
+//     // BEGIN:VCARD
+//     // VERSION:4.0
+//     // FN:Ann\, B
+//     // END:VCARD
+// ```
+pub fn write(card: VCard) -> Str []
+    var bound = 64
+    for p in card.props
+        bound += bound_of(p)
+    var out: [u8] = list.with_capacity(bound)
+    let version = if card.version == ""
+        "4.0"
+    else
+        card.version
+    var w = if version == "3.0"
+        vcwrite.writer_30()
+    else
+        vcwrite.writer()
+    vcwrite.put_raw(var out, var w, "BEGIN:VCARD")
+    vcwrite.end_line(var out, var w)
+    vcwrite.put_raw(var out, var w, "VERSION:")
+    vcwrite.put_raw(var out, var w, version)
+    vcwrite.end_line(var out, var w)
+    for p in card.props
+        write_prop(var out, var w, p)
+    vcwrite.put_raw(var out, var w, "END:VCARD")
+    vcwrite.end_line(var out, var w)
+    str_of(out)
+
+// Write several cards one after another.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let a = VCard { version: "4.0", props: [] }
+//     println("${str.len(vcard.write_all([a, a]))}")     // 64
+// ```
+pub fn write_all(cards: [VCard]) -> Str []
+    var parts: [Str] = []
+    for c in cards
+        list.push(parts, write(c))
+    str.join(parts, "")
+
+// ── Reaching into a card ─────────────────────────────────────────────
+
+// The first property with a name (in any case), or None.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let c = VCard { version: "4.0", props: [vcard.text_prop("FN", "Ann")] }
+//     match vcard.find(c, "fn")
+//         Some(p) => println(p.value)     // Ann
+//         None    => println("no FN")
+// ```
+pub fn find(card: VCard, name: Str) -> ?VcProp []
+    let want = str.upper(name)
+    for p in card.props
+        if p.name == want
+            return Some(p)
+    None
+
+// Every property with a name, in the order they were written.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let c = VCard { version: "4.0", props: [vcard.text_prop("TEL", "1"), vcard.text_prop("TEL", "2")] }
+//     println("${list.len(vcard.find_all(c, "TEL"))}")     // 2
+// ```
+pub fn find_all(card: VCard, name: Str) -> [VcProp] []
+    let want = str.upper(name)
+    var out: [VcProp] = []
+    for p in card.props
+        if p.name == want
+            list.push(out, p)
+    out
+
+// The first parameter of a property with a name, or None.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let p = VcProp { group: "", name: "TEL", params: [vcard.param("pref", ["1"])], value: "5" }
+//     match vcard.find_param(p, "PREF")
+//         Some(x) => println(x.values[0])     // 1
+//         None    => println("none")
+// ```
+pub fn find_param(p: VcProp, name: Str) -> ?VcParam []
+    let want = str.upper(name)
+    for x in p.params
+        if x.name == want
+            return Some(x)
+    None
+
+// Whether a property's `TYPE` parameter includes a value, ignoring case.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     let p = VcProp { group: "", name: "TEL", params: [vcard.param("TYPE", ["work", "voice"])], value: "5" }
+//     println("${vcard.has_type(p, "VOICE")}")     // true
+// ```
+pub fn has_type(p: VcProp, want: Str) -> Bool []
+    match find_param(p, "TYPE")
+        None    => false
+        Some(x) =>
+            for v in x.values
+                if str.upper(v) == str.upper(want)
+                    return true
+            false
+
+// ── Building a card ──────────────────────────────────────────────────
+
+// A parameter, its name in capitals.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.param("type", ["home"]).name)     // TYPE
+// ```
+pub fn param(name: Str, values: [Str]) -> VcParam []
+    VcParam { name: str.upper(name), values: values }
+
+// A property whose value is already in its written form.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.raw_prop("tel", [], "+1-555-0100").name)     // TEL
+// ```
+pub fn raw_prop(name: Str, params: [VcParam], value: Str) -> VcProp []
+    VcProp { group: "", name: str.upper(name), params: params, value: value }
+
+// Escape text for a value (RFC 6350 section 3.4): a backslash, a
+// semicolon and a comma get a backslash, a line feed becomes `\n` and a
+// carriage return is dropped.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.escape_text("a;b\nc"))     // a\;b\nc
+// ```
+pub fn escape_text(s: Str) -> Str []
+    var parts: [Str] = []
+    for i in 0..str.len(s)
+        let b = str.byte_at_or(s, i, 0)
+        if b == '\\' or b == ';' or b == ','
+            list.push(parts, "\\")
+            list.push(parts, str.from_byte(b))
+        elif b == '\n'
+            list.push(parts, "\\n")
+        elif b != '\r'
+            list.push(parts, str.from_byte(b))
+    str.join(parts, "")
+
+// A property holding text, escaped.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.text_prop("NOTE", "a,b").value)     // a\,b
+// ```
+pub fn text_prop(name: Str, text: Str) -> VcProp []
+    raw_prop(name, [], escape_text(text))
+
+// Remove the escapes of a raw value: a backslash makes the next byte
+// literal, and `\n` is a line feed.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.unescape_text("a\\,b"))     // a,b
+// ```
+pub fn unescape_text(raw: Str) -> Str []
+    let src = bytes.to_byte_list(bytes.from_str(raw))
+    var out: [u8] = list.with_capacity(list.len(src) + 1)
+    let ok = vcscan.unescape_range(src, 0, list.len(src), var out)
+    str_of(out)
+
+// The text of a property: its value, unescaped.
+//
+// ```novo
+// use vcard
+//
+// fn main() [io]
+//     println(vcard.text_of(vcard.raw_prop("NOTE", [], "a\\nb")))
+// ```
+pub fn text_of(p: VcProp) -> Str []
+    unescape_text(p.value)

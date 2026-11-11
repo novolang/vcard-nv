@@ -1,0 +1,335 @@
+// vcjcard.nv — vCard as JSON, and JSON as vCard (RFC 7095).
+//
+// A jCard is `["vcard", [property, ...]]`, and a property is `[name,
+// parameters, type, value, ...]`: the name in lower case, an object of
+// parameters, the value type in lower case, and then the value or values.
+// The value is in the JSON type its type names, and a structured value is
+// an array of its components.
+//
+// WHAT THE CONVERSION CHANGES, AND ONLY THAT. RFC 7095 section 3.1
+// lists the differences between the two forms and this module makes
+// exactly those: lines are unfolded and unescaped on the way to JSON and
+// escaped and folded on the way back; dates and times are written in
+// ISO 8601's extended form (`1996-04-15`) instead of the basic form
+// (`19960415`); `VALUE` becomes the type; a group becomes the `group`
+// parameter; a parameter with several values becomes an array.
+//
+// THE TYPE `unknown` KEEPS WHAT IS NOT UNDERSTOOD. A property whose
+// name this package has no value type for, and that has no `VALUE`
+// parameter, is written with the type `unknown` and its text as it was
+// (section 5.1). The same goes for a date, time, boolean or integer that
+// does not read as one: the text survives and its type is not
+// claimed. On the way back `unknown` writes no `VALUE` and the text goes
+// into the vCard unchanged. When the property did have a `VALUE`, the
+// type it declared travels as a `value` member of the parameters object,
+// which RFC 7095 section 5.1 allows for a parameter it does not know, so
+// that the `VALUE` is written back.
+//
+// THE GROUP KEEPS ITS CASE. The RFC says a group's case SHOULD be
+// lowered going to JSON and raised coming back, and its own example keeps
+// `CONTACT` as it was. Group names are case-insensitive either way, and
+// this module changes nothing it does not have to.
+
+use vcard
+use vcerror
+use vcjson
+use vcvalue
+
+fn lower_params_list(name: Str) -> Bool
+    name == "TYPE" or name == "PID" or name == "SORT-AS"
+
+// A parameter as a JSON member: `"type":["work","voice"]`, or a single
+// string for one value.
+fn param_json(x: VcParam) -> Str
+    let key = vcjson.quote(str.lower(x.name))
+    if lower_params_list(x.name) and list.len(x.values) != 1
+        var items: [Str] = []
+        for v in x.values
+            list.push(items, vcjson.quote(v))
+        return "${key}:[${str.join(items, ",")}]"
+    "${key}:${vcjson.quote(str.join(x.values, ","))}"
+
+// The parameters of a property as a JSON object. `kept_value` is the
+// value type to keep as a `value` member when the value could not be
+// converted and travels as `unknown`, so that coming back it is not lost.
+fn params_json(p: VcProp, kept_value: Str) -> Str
+    var members: [Str] = []
+    if p.group != ""
+        list.push(members, "\"group\":${vcjson.quote(p.group)}")
+    for x in p.params
+        if x.name != "VALUE"
+            list.push(members, param_json(x))
+    if kept_value != ""
+        list.push(members, "\"value\":${vcjson.quote(kept_value)}")
+    "{${str.join(members, ",")}}"
+
+// The components of a structured value that are lists in themselves.
+fn components_are_lists(name: Str) -> Bool
+    name == "N" or name == "ADR"
+
+// How many components a structured property must have.
+fn required_components(name: Str) -> Int
+    if name == "N"
+        5
+    elif name == "ADR"
+        7
+    else
+        0
+
+// One component as JSON: a string, or an array when it has several
+// values.
+fn component_json(comp: Str, lists: Bool) -> Str
+    if not lists
+        return vcjson.quote(vcard.unescape_text(comp))
+    let items = vcvalue.cut_text(comp, ",")
+    if list.len(items) == 1
+        return vcjson.quote(items[0])
+    var out: [Str] = []
+    for i in items
+        list.push(out, vcjson.quote(i))
+    "[${str.join(out, ",")}]"
+
+// The values of a text property, as the elements that follow the type.
+fn text_values_json(p: VcProp) -> Str
+    let shape = vcvalue.shape(p.name)
+    if shape == "list"
+        var out: [Str] = []
+        for i in vcvalue.cut_text(p.value, ",")
+            list.push(out, vcjson.quote(i))
+        return str.join(out, ",")
+    if shape == "structured"
+        var comps = vcvalue.cut(p.value, ";")
+        let need = required_components(p.name)
+        while list.len(comps) < need
+            list.push(comps, "")
+        if list.len(comps) == 1
+            return component_json(comps[0], false)
+        var out: [Str] = []
+        for c in comps
+            list.push(out, component_json(c, components_are_lists(p.name)))
+        return "[${str.join(out, ",")}]"
+    vcjson.quote(vcard.unescape_text(p.value))
+
+// The type and the values of a property, as `"type",value...`.
+fn typed_json(p: VcProp) -> Str
+    let kind = vcvalue.kind_of(p)
+    let raw = str.trim(p.value)
+    let unknown = "\"unknown\",${vcjson.quote(p.value)}"
+    if kind == "unknown"
+        return unknown
+    if kind == "text"
+        return "\"text\",${text_values_json(p)}"
+    if kind == "uri" or kind == "language-tag"
+        return "${vcjson.quote(kind)},${vcjson.quote(p.value)}"
+    if kind == "boolean"
+        match vcvalue.parse_bool(raw)
+            Some(b) =>
+                return "\"boolean\",${b}"
+            None    =>
+                return unknown
+    if kind == "integer"
+        match vcvalue.parse_integer(raw)
+            Some(n) =>
+                return "\"integer\",${n}"
+            None    =>
+                return unknown
+    if kind == "float"
+        match vcvalue.parse_float(raw)
+            Some(_) =>
+                return "\"float\",${raw}"
+            None    =>
+                return unknown
+    match vcvalue.to_extended(raw, kind)
+        Some(v) => "${vcjson.quote(kind)},${vcjson.quote(v)}"
+        None    => unknown
+
+fn prop_json(p: VcProp) -> Str
+    let typed = typed_json(p)
+    let kind = vcvalue.kind_of(p)
+    let kept = if kind != "unknown" and str.starts_with(typed, "\"unknown\",")
+        kind
+    else
+        ""
+    "[${vcjson.quote(str.lower(p.name))},${params_json(p, kept)},${typed}]"
+
+// Write a card as a jCard in compact JSON.  The `version` property comes
+// first, as section 3.3.1.1 requires, and a card with no version is
+// written as 4.0.
+//
+// ```novo
+// use vcjcard
+// use vcard
+//
+// fn main() [io]
+//     let c = VCard { version: "4.0", props: [vcard.text_prop("FN", "Ann")] }
+//     println(vcjcard.to_jcard(c))
+//     // ["vcard",[["version",{},"text","4.0"],["fn",{},"text","Ann"]]]
+// ```
+pub fn to_jcard(card: VCard) -> Str []
+    let version = if card.version == ""
+        "4.0"
+    else
+        card.version
+    var props: [Str] = ["[\"version\",{},\"text\",${vcjson.quote(version)}]"]
+    for p in card.props
+        list.push(props, prop_json(p))
+    "[\"vcard\",[${str.join(props, ",")}]]"
+
+// Write several cards as a JSON array of jCards, which is how section 3.2
+// says a document holds more than one.
+//
+// ```novo
+// use vcjcard
+//
+// fn main() [io]
+//     let c = VCard { version: "4.0", props: [] }
+//     println(vcjcard.to_jcard_all([c, c]))
+// ```
+pub fn to_jcard_all(cards: [VCard]) -> Str []
+    var out: [Str] = []
+    for c in cards
+        list.push(out, to_jcard(c))
+    "[${str.join(out, ",")}]"
+
+// ── Reading ──────────────────────────────────────────────────────────
+
+fn bad(why: Str) -> VcError
+    VcBadJcard(why)
+
+// The text of a node that may be a string, a number or a boolean.
+fn scalar_text(doc: JsonDoc, i: Int) -> Str
+    vcjson.text(doc, i)
+
+// A structured or list value's elements joined back into the vCard's
+// escaped form.
+fn raw_of_text_values(doc: JsonDoc, nodes: [Int], name: Str) -> Str
+    if vcvalue.shape(name) == "list"
+        var out: [Str] = []
+        for n in nodes
+            list.push(out, vcard.escape_text(scalar_text(doc, n)))
+        return str.join(out, ",")
+    let first = nodes[0]
+    if vcjson.kind(doc, first) != JSON_ARRAY
+        return vcard.escape_text(scalar_text(doc, first))
+    var comps: [Str] = []
+    for c in vcjson.items(doc, first)
+        if vcjson.kind(doc, c) == JSON_ARRAY
+            var vals: [Str] = []
+            for v in vcjson.items(doc, c)
+                list.push(vals, vcard.escape_text(scalar_text(doc, v)))
+            list.push(comps, str.join(vals, ","))
+        else
+            list.push(comps, vcard.escape_text(scalar_text(doc, c)))
+    str.join(comps, ";")
+
+// The parameters of a property object, and its group.
+struct ParamsRead
+    group: Str
+    params: [VcParam]
+
+fn read_params(doc: JsonDoc, obj: Int) -> ParamsRead
+    var group = ""
+    var params: [VcParam] = []
+    for m in vcjson.items(doc, obj)
+        let key = vcjson.key(doc, m)
+        if key == "group"
+            group = scalar_text(doc, m)
+        elif vcjson.kind(doc, m) == JSON_ARRAY
+            var vals: [Str] = []
+            for v in vcjson.items(doc, m)
+                list.push(vals, scalar_text(doc, v))
+            list.push(params, vcard.param(key, vals))
+        else
+            list.push(params, vcard.param(key, [scalar_text(doc, m)]))
+    ParamsRead { group: group, params: params }
+
+// One property array to a property.
+fn read_prop(doc: JsonDoc, node: Int) -> Result<VcProp, VcError>
+    let parts = vcjson.items(doc, node)
+    if vcjson.kind(doc, node) != JSON_ARRAY or list.len(parts) < 4
+        return Err(bad("a property is an array of at least four elements"))
+    if vcjson.kind(doc, parts[0]) != JSON_STRING
+        return Err(bad("a property name must be a string"))
+    if vcjson.kind(doc, parts[1]) != JSON_OBJECT
+        return Err(bad("the parameters of a property must be an object"))
+    if vcjson.kind(doc, parts[2]) != JSON_STRING
+        return Err(bad("the type of a property must be a string"))
+    let name = str.upper(vcjson.text(doc, parts[0]))
+    let kind = str.lower(vcjson.text(doc, parts[2]))
+    let pr = read_params(doc, parts[1])
+    let values = list.slice(parts, 3, list.len(parts))
+    var raw = ""
+    if kind == "unknown" or kind == "uri" or kind == "language-tag"
+        raw = scalar_text(doc, values[0])
+    elif kind == "text"
+        raw = raw_of_text_values(doc, values, name)
+    elif kind == "boolean"
+        raw = str.upper(scalar_text(doc, values[0]))
+    elif kind == "integer" or kind == "float"
+        raw = scalar_text(doc, values[0])
+    else
+        match vcvalue.to_basic(scalar_text(doc, values[0]), kind)
+            Some(v) =>
+                raw = v
+            None    =>
+                return Err(bad("${name} does not hold a ${kind}: `${scalar_text(doc, values[0])}`"))
+    let typed = kind != "unknown" and kind != vcvalue.default_kind(name)
+    let params = if typed
+        list.concat([vcard.param("VALUE", [kind])], pr.params)
+    else
+        pr.params
+    Ok(VcProp { group: pr.group, name: name, params: params, value: raw })
+
+// One `["vcard", [...]]` array to a card.
+fn read_card(doc: JsonDoc, node: Int) -> Result<VCard, VcError>
+    let parts = vcjson.items(doc, node)
+    if vcjson.kind(doc, node) != JSON_ARRAY or list.len(parts) != 2
+        return Err(bad("a jCard is an array of two elements"))
+    if vcjson.kind(doc, parts[0]) != JSON_STRING or vcjson.text(doc, parts[0]) != "vcard"
+        return Err(bad("a jCard begins with the string \"vcard\""))
+    if vcjson.kind(doc, parts[1]) != JSON_ARRAY
+        return Err(bad("the properties of a jCard are an array"))
+    var version = ""
+    var props: [VcProp] = []
+    for n in vcjson.items(doc, parts[1])
+        match read_prop(doc, n)
+            Err(e) =>
+                return Err(e)
+            Ok(p)  =>
+                if p.name == "VERSION"
+                    version = vcard.unescape_text(p.value)
+                else
+                    list.push(props, p)
+    Ok(VCard { version: version, props: props })
+
+// Read a jCard, or an array of jCards, as cards.
+//
+// ```novo
+// use vcjcard
+//
+// fn main() [io]
+//     match vcjcard.from_jcard("[\"vcard\",[[\"version\",{},\"text\",\"4.0\"],[\"fn\",{},\"text\",\"Ann\"]]]")
+//         Ok(cards) => println("${cards[0].props[0].value}")     // Ann
+//         Err(e)    => println(e.message())
+// ```
+pub fn from_jcard(text: Str) -> Result<[VCard], VcError> []
+    let doc = match vcjson.parse(text)
+        Err(e) =>
+            return Err(e)
+        Ok(d)  => d
+    if vcjson.kind(doc, 0) != JSON_ARRAY
+        return Err(bad("the document is not an array"))
+    let top = vcjson.items(doc, 0)
+    var cards: [VCard] = []
+    if list.len(top) == 2 and vcjson.kind(doc, top[0]) == JSON_STRING
+        match read_card(doc, 0)
+            Err(e) =>
+                return Err(e)
+            Ok(c)  => list.push(cards, c)
+        return Ok(cards)
+    for n in top
+        match read_card(doc, n)
+            Err(e) =>
+                return Err(e)
+            Ok(c)  => list.push(cards, c)
+    Ok(cards)

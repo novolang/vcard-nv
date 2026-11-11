@@ -1,0 +1,120 @@
+// vcjson_tests.nv — the JSON reader and the string quoter.
+//
+// The reader is held to RFC 8259's grammar: each refusal below is a rule
+// of it, and each acceptance is a form the jCard of RFC 7095 uses.
+
+use std.test
+use vcjson
+
+fn doc(text: Str) -> JsonDoc
+    match vcjson.parse(text)
+        Ok(d)  => d
+        Err(e) =>
+            test.fail("${text}: ${e.message()}")
+            JsonDoc { kinds: [], texts: [], names: [], kids: [] }
+
+fn refused(text: Str) -> Str
+    match vcjson.parse(text)
+        Ok(_)  => "read"
+        Err(e) => e.message()
+
+// The reason a text is refused, without the offset.
+fn why(text: Str) -> Str
+    match vcjson.parse(text)
+        Ok(_)  => "read"
+        Err(e) =>
+            let m = e.message()
+            let k = str.index(m, ": ") ?? 0
+            str.slice(m, k + 2, str.len(m))
+
+@test
+fn test_every_kind_of_value_is_read() [io]
+    let d = doc("[null, true, false, 12, -3.5e+2, \"s\", [], {}, {\"k\": [1]}]")
+    let items = vcjson.items(d, 0)
+    test.assert(list.len(items) == 9)
+    test.assert(vcjson.kind(d, 0) == JSON_ARRAY)
+    test.assert(vcjson.kind(d, items[0]) == JSON_NULL)
+    test.assert(vcjson.kind(d, items[1]) == JSON_BOOL and vcjson.text(d, items[1]) == "true")
+    test.assert(vcjson.text(d, items[2]) == "false")
+    test.assert(vcjson.kind(d, items[3]) == JSON_NUMBER and vcjson.text(d, items[3]) == "12")
+    test.assert(vcjson.text(d, items[4]) == "-3.5e+2")
+    test.assert(vcjson.kind(d, items[5]) == JSON_STRING and vcjson.text(d, items[5]) == "s")
+    test.assert(vcjson.kind(d, items[6]) == JSON_ARRAY and list.len(vcjson.items(d, items[6])) == 0)
+    test.assert(vcjson.kind(d, items[7]) == JSON_OBJECT and list.len(vcjson.items(d, items[7])) == 0)
+    let obj = items[8]
+    test.assert(vcjson.key(d, vcjson.items(d, obj)[0]) == "k")
+    match vcjson.member(d, obj, "k")
+        Some(m) => test.assert(vcjson.kind(d, m) == JSON_ARRAY)
+        None    => test.fail("the member k")
+    test.assert(vcjson.member(d, obj, "other") == None)
+
+@test
+fn test_whitespace_and_numbers() [io]
+    let d = doc(" \t\r\n [ 0 , -0 , 0.5 , 1E5 , 1e-5 , 10 ] \n")
+    test.assert(list.len(vcjson.items(d, 0)) == 6)
+    test.assert(vcjson.text(d, vcjson.items(d, 0)[3]) == "1E5")
+    test.assert(vcjson.kind(doc("17"), 0) == JSON_NUMBER)
+
+@test
+fn test_string_escapes_are_decoded() [io]
+    let d = doc("\"a\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20AC\\uD834\\uDD1E\"")
+    test.assert(vcjson.text(d, 0) == "a\"\\/\b\f\n\r\tAé€𝄞")
+    test.assert(vcjson.text(doc("\"é€𝄞\""), 0) == "é€𝄞")
+
+@test
+fn test_text_that_is_not_json_is_refused_where_it_goes_wrong() [io]
+    test.assert(refused("") == "the JSON is not well formed at byte 0: a value was expected")
+    test.assert(refused("[1,]") == "the JSON is not well formed at byte 3: a value was expected")
+    test.assert(refused("[1 2]") == "the JSON is not well formed at byte 3: a comma or a closing bracket was expected")
+    test.assert(refused("[1") == "the JSON is not well formed at byte 2: a comma or a closing bracket was expected")
+    test.assert(refused("{\"a\":1,}") == "the JSON is not well formed at byte 7: an object key must be a string")
+    test.assert(refused("{a:1}") == "the JSON is not well formed at byte 1: an object key must be a string")
+    test.assert(refused("{\"a\" 1}") == "the JSON is not well formed at byte 5: a colon was expected")
+    test.assert(refused("{\"a\":1 \"b\":2}") == "the JSON is not well formed at byte 7: a comma or a closing brace was expected")
+    test.assert(refused("{\"a\":}") == "the JSON is not well formed at byte 5: a value was expected")
+    test.assert(refused("[1] x") == "the JSON is not well formed at byte 4: text follows the value")
+    test.assert(refused("tru") == "the JSON is not well formed at byte 0: unexpected text")
+    test.assert(refused("nul") == "the JSON is not well formed at byte 0: unexpected text")
+    test.assert(refused("fals") == "the JSON is not well formed at byte 0: unexpected text")
+    test.assert(refused("'a'") == "the JSON is not well formed at byte 0: a value was expected")
+
+@test
+fn test_string_and_number_faults() [io]
+    test.assert(why("\"abc") == "a string is never closed")
+    test.assert(why("\"a\nb\"") == "a control character in a string must be escaped")
+    test.assert(why("\"\\q\"") == "an unknown escape")
+    test.assert(why("\"\\u12\"") == "\\u needs four hexadecimal digits")
+    test.assert(why("\"\\uD834\"") == "a lone surrogate")
+    test.assert(why("\"\\uDD1E\"") == "a lone surrogate")
+    test.assert(why("\"\\uD834\\u0041\"") == "a high surrogate must be followed by a low one")
+    test.assert(why("\"\\uD834\\uZZZZ\"") == "\\u needs four hexadecimal digits")
+    test.assert(why("-") == "a number needs digits")
+    test.assert(why("1.") == "a fraction needs digits")
+    test.assert(why("1e") == "an exponent needs digits")
+    test.assert(why("1e+") == "an exponent needs digits")
+    test.assert(why("01") == "text follows the value")
+    test.assert(why("[\"a\\u00zz\"]") == "\\u needs four hexadecimal digits")
+    test.assert(why("{\"a\\q\":1}") == "an unknown escape")
+    test.assert(why("[-]") == "a number needs digits")
+    test.assert(why("{\"a\":-}") == "a number needs digits")
+    test.assert(why("{\"a\":\"\\q\"}") == "an unknown escape")
+
+@test
+fn test_nesting_is_limited() [io]
+    let ok = "${str.repeat("[", 64)}${str.repeat("]", 64)}"
+    test.assert(refused(ok) == "read")
+    let deep = "${str.repeat("[", 66)}${str.repeat("]", 66)}"
+    test.assert(str.contains(refused(deep), "nesting is deeper than 64 levels"))
+    let deep_obj = "${str.repeat("{\"a\":", 66)}1${str.repeat("}", 66)}"
+    test.assert(str.contains(refused(deep_obj), "nesting is deeper than 64 levels"))
+
+@test
+fn test_a_string_is_quoted_for_json() [io]
+    test.assert(vcjson.quote("plain") == "\"plain\"")
+    test.assert(vcjson.quote("a\"b\\c") == "\"a\\\"b\\\\c\"")
+    test.assert(vcjson.quote("\n\r\t\b\f") == "\"\\n\\r\\t\\b\\f\"")
+    test.assert(vcjson.quote("\x01\x1f") == "\"\\u0001\\u001f\"")
+    test.assert(vcjson.quote("é€") == "\"é€\"")
+    match vcjson.parse(vcjson.quote("a\"b\n\x07é"))
+        Ok(d)  => test.assert(vcjson.text(d, 0) == "a\"b\n\x07é")
+        Err(e) => test.fail(e.message())

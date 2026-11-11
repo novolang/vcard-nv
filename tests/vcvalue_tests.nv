@@ -1,0 +1,243 @@
+// vcvalue_tests.nv — what the text of a value means.
+//
+// The date and time vectors are the tables of RFC 7095 sections 3.5.3 to
+// 3.5.7, which print each vCard form beside its jCard form. The
+// structured vectors are the examples of RFC 6350 sections 6.2 and 6.3.
+
+use std.test
+use vcard
+use vcvalue
+
+fn ext(text: Str, kind: Str) -> Str
+    vcvalue.to_extended(text, kind) ?? "NONE"
+
+fn basic(text: Str, kind: Str) -> Str
+    vcvalue.to_basic(text, kind) ?? "NONE"
+
+// ── The table of properties ──────────────────────────────────────────
+
+@test
+fn test_each_property_has_the_value_type_the_rfc_gives_it() [io]
+    for name in ["SOURCE",
+    "PHOTO",
+    "impp",
+    "GEO",
+    "LOGO",
+    "MEMBER",
+    "SOUND",
+    "URL",
+    "FBURL",
+    "CALADRURI",
+    "CALURI",
+    "AGENT"]
+        test.assert(vcvalue.default_kind(name) == "uri")
+    for name in ["KIND", "FN", "N", "NICKNAME", "GENDER", "ADR", "LABEL", "EMAIL", "TITLE", "ROLE", "ORG", "CATEGORIES",
+                 "NOTE", "PRODID", "XML", "NAME", "PROFILE", "CLASS", "MAILER", "SORT-STRING", "CLIENTPIDMAP", "TEL",
+                 "UID", "RELATED", "KEY", "TZ"]
+        test.assert(vcvalue.default_kind(name) == "text")
+    test.assert(vcvalue.default_kind("BDAY") == "date-and-or-time")
+    test.assert(vcvalue.default_kind("anniversary") == "date-and-or-time")
+    test.assert(vcvalue.default_kind("REV") == "timestamp")
+    test.assert(vcvalue.default_kind("LANG") == "language-tag")
+    test.assert(vcvalue.default_kind("X-COMPLAINT-URI") == "")
+
+@test
+fn test_a_value_is_structured_a_list_or_single() [io]
+    for name in ["N", "adr", "ORG", "GENDER", "CLIENTPIDMAP"]
+        test.assert(vcvalue.shape(name) == "structured")
+    test.assert(vcvalue.shape("NICKNAME") == "list" and vcvalue.shape("categories") == "list")
+    test.assert(vcvalue.shape("FN") == "single")
+
+@test
+fn test_the_value_type_is_the_value_parameter_the_default_or_unknown() [io]
+    let with = vcard.raw_prop("BDAY", [vcard.param("VALUE", ["TEXT"])], "circa 1800")
+    test.assert(vcvalue.kind_of(with) == "text")
+    test.assert(vcvalue.kind_of(vcard.raw_prop("BDAY", [], "1996")) == "date-and-or-time")
+    test.assert(vcvalue.kind_of(vcard.raw_prop("X-N", [], "1")) == "unknown")
+    test.case("a VALUE parameter with no value falls back to the default")
+    test.assert(vcvalue.kind_of(vcard.raw_prop("BDAY", [vcard.param("VALUE", [])], "1996")) == "date-and-or-time")
+
+// ── Structured values ────────────────────────────────────────────────
+
+@test
+fn test_values_are_cut_at_unescaped_separators() [io]
+    test.assert(vcvalue.cut("a;b\\;c;", ";") == ["a", "b\\;c", ""])
+    test.assert(vcvalue.cut_text("a;b\\;c;", ";") == ["a", "b;c", ""])
+    test.assert(vcvalue.cut_text("Jim,Jimmie", ",") == ["Jim", "Jimmie"])
+    test.assert(vcvalue.text_list("INTERNET,IETF,INDUSTRY,INFORMATION TECHNOLOGY") == ["INTERNET", "IETF", "INDUSTRY", "INFORMATION TECHNOLOGY"])
+    test.assert(vcvalue.text_list("TRAVEL AGENT") == ["TRAVEL AGENT"])
+
+@test
+fn test_a_name_has_five_components_each_a_list() [io]
+    let n = vcvalue.parse_n("Stevenson;John;Philip,Paul;Dr.;Jr.,M.D.,A.C.P.")
+    test.assert(n.family == ["Stevenson"] and n.given == ["John"])
+    test.assert(n.additional == ["Philip", "Paul"] and n.prefixes == ["Dr."])
+    test.assert(n.suffixes == ["Jr.", "M.D.", "A.C.P."])
+    test.case("missing components are empty lists")
+    let short = vcvalue.parse_n("Public;John")
+    test.assert(short.additional == [] and short.suffixes == [] and short.family == ["Public"])
+    test.assert(vcvalue.parse_n("Public;John;Quinlan;Mr.;Esq.").suffixes == ["Esq."])
+
+@test
+fn test_an_address_has_seven_components() [io]
+    let a = vcvalue.parse_adr(";;123 Main Street;Any Town;CA;91921-1234;U.S.A.")
+    test.assert(a.po_box == [] and a.extended == [] and a.street == ["123 Main Street"])
+    test.assert(a.locality == ["Any Town"] and a.region == ["CA"] and a.postal_code == ["91921-1234"])
+    test.assert(a.country == ["U.S.A."])
+    let b = vcvalue.parse_adr(";;My Street,Left Side,Second Shack;Hometown;PA;18252;U.S.A.")
+    test.assert(b.street == ["My Street", "Left Side", "Second Shack"])
+
+@test
+fn test_an_organisation_and_a_gender() [io]
+    test.assert(vcvalue.parse_org("ABC\\, Inc.;North American Division;Marketing") == ["ABC, Inc.", "North American Division", "Marketing"])
+    let m = vcvalue.parse_gender("M")
+    test.assert(m.sex == "M" and m.identity == "")
+    let f = vcvalue.parse_gender("F;grrrl")
+    test.assert(f.sex == "F" and f.identity == "grrrl")
+    test.assert(vcvalue.parse_gender(";it's complicated").sex == "")
+    test.assert(vcvalue.parse_gender(";it's complicated").identity == "it's complicated")
+
+@test
+fn test_a_position_is_a_geo_uri() [io]
+    match vcvalue.parse_geo("geo:37.386013,-122.082932")
+        Some(g) =>
+            test.assert(g.latitude == 37.386013 and g.longitude == -122.082932)
+        None    => test.fail("RFC 6350's own example")
+    match vcvalue.parse_geo("GEO:46.77,-71.28;u=10")
+        Some(g) => test.assert(g.longitude == -71.28)
+        None    => test.fail("parameters are ignored")
+    test.assert(vcvalue.parse_geo("https://x") == None)
+    test.assert(vcvalue.parse_geo("geo:37.38") == None)
+    test.assert(vcvalue.parse_geo("geo:north,-122") == None)
+    test.assert(vcvalue.parse_geo("geo:37.38,west") == None)
+
+@test
+fn test_a_telephone_number_is_a_uri_or_text() [io]
+    let u = vcvalue.parse_tel("tel:+1-555-555-5555;ext=5555")
+    test.assert(u.uri and u.number == "+1-555-555-5555" and u.ext == "5555")
+    let v = vcvalue.parse_tel("TEL:+33-01-23-45-67")
+    test.assert(v.uri and v.ext == "" and v.number == "+33-01-23-45-67")
+    let w = vcvalue.parse_tel("tel:555;phone-context=x;ext=7")
+    test.assert(w.ext == "7")
+    let t = vcvalue.parse_tel("+1 (919) 555\\,7878")
+    test.assert(t.uri == false and t.number == "+1 (919) 555,7878")
+
+// ── Booleans and numbers ─────────────────────────────────────────────
+
+@test
+fn test_booleans_integers_and_floats() [io]
+    test.assert(vcvalue.parse_bool("TRUE") == Some(true))
+    test.assert(vcvalue.parse_bool("false") == Some(false))
+    test.assert(vcvalue.parse_bool("yes") == None)
+    test.assert(vcvalue.parse_integer("42") == Some(42))
+    test.assert(vcvalue.parse_integer("+42") == Some(42))
+    test.assert(vcvalue.parse_integer("-7") == Some(-7))
+    test.assert(vcvalue.parse_integer("") == None)
+    test.assert(vcvalue.parse_integer("4.2") == None)
+    test.assert(vcvalue.parse_integer("4e2") == None)
+    test.assert(vcvalue.parse_integer("4E2") == None)
+    test.assert(vcvalue.parse_integer("x") == None)
+    test.assert(vcvalue.parse_float("1.5") == Some(1.5))
+    test.assert(vcvalue.parse_float("+1.5") == Some(1.5))
+    test.assert(vcvalue.parse_float("-0.25") == Some(-0.25))
+    test.assert(vcvalue.parse_float("") == None)
+    test.assert(vcvalue.parse_float("2e10") == None)
+    test.assert(vcvalue.parse_float("2E10") == None)
+    test.assert(vcvalue.parse_float("x") == None)
+
+// ── Dates and times: the tables of RFC 7095 ──────────────────────────
+
+@test
+fn test_rfc_7095_section_3_5_3_dates() [io]
+    test.case("the table: complete, reduced, truncated")
+    for row in [["19850412", "1985-04-12"], ["1985-04", "1985-04"], ["1985", "1985"],
+                ["--0412", "--04-12"], ["--04", "--04"], ["---12", "---12"]]
+        test.assert(ext(row[0], "date") == row[1])
+        test.assert(basic(row[1], "date") == row[0])
+    test.case("either form is accepted as input")
+    test.assert(ext("1985-04-12", "date") == "1985-04-12")
+    test.assert(ext("--04-12", "date") == "--04-12")
+    test.assert(basic("19850412", "date") == "19850412")
+    test.case("what is not a date")
+    for bad in ["", "198", "19850", "1985041", "198504123", "abcd", "1985-13", "19851301", "19850432", "--13", "--0132",
+                "--041", "--0412x", "--ab", "--00", "---1", "---ab", "---32", "---00", "1985-04-1", "1985-0x"]
+        test.assert(ext(bad, "date") == "NONE")
+
+@test
+fn test_rfc_7095_section_3_5_4_times() [io]
+    test.case("the table: complete, reduced, truncated")
+    for row in [["232050", "23:20:50"],
+    ["2320", "23:20"],
+    ["23", "23"],
+    ["-2050", "-20:50"],
+    ["-20", "-20"],
+    ["--50", "--50"]]
+        test.assert(ext(row[0], "time") == row[1])
+        test.assert(basic(row[1], "time") == row[0])
+    test.case("every shape may carry a zone")
+    test.assert(ext("232050Z", "time") == "23:20:50Z")
+    test.assert(ext("232050-0800", "time") == "23:20:50-08:00")
+    test.assert(ext("2320+04", "time") == "23:20+04")
+    test.assert(ext("-2050+0530", "time") == "-20:50+05:30")
+    test.assert(basic("12:30:00-08:00", "time") == "123000-0800")
+    test.assert(basic("12:30:00+01", "time") == "123000+01")
+    test.assert(basic("12:30:00Z", "time") == "123000Z")
+    test.case("a leap second, and the limits")
+    test.assert(ext("235960", "time") == "23:59:60")
+    test.assert(ext("--60", "time") == "--60")
+    test.case("what is not a time")
+    for bad in ["", "2", "23205", "24", "2360", "235961", "-60", "-2061", "--61", "ab", "23:2x", "232050Q", "232050+", "232050+x1",
+                "232050+24", "232050+0560", "232050+123", "-123", "---12", "T2320"]
+        test.assert(ext(bad, "time") == "NONE")
+
+@test
+fn test_rfc_7095_section_3_5_5_date_times() [io]
+    test.case("the table")
+    for row in [["19850412T232050", "1985-04-12T23:20:50"], ["19850412T232050Z", "1985-04-12T23:20:50Z"],
+                ["19850412T232050+0400", "1985-04-12T23:20:50+04:00"], ["19850412T232050+04", "1985-04-12T23:20:50+04"],
+                ["19850412T2320", "1985-04-12T23:20"], ["19850412T23", "1985-04-12T23"],
+                ["--0412T2320", "--04-12T23:20"], ["--04T2320", "--04T23:20"], ["---12T2320", "---12T23:20"],
+                ["--04T23", "--04T23"]]
+        test.assert(ext(row[0], "date-time") == row[1])
+        test.assert(basic(row[1], "date-time") == row[0])
+    test.case("what is not a date-time")
+    for bad in ["19850412", "T2320", "19850412T", "19850412Tab", "xxxxT2320", "19851301T2320"]
+        test.assert(ext(bad, "date-time") == "NONE")
+
+@test
+fn test_rfc_7095_section_3_5_6_date_and_or_time() [io]
+    test.assert(ext("20130214T123000", "date-and-or-time") == "2013-02-14T12:30:00")
+    test.assert(ext("---22T1400", "date-and-or-time") == "---22T14:00")
+    test.assert(ext("1985", "date-and-or-time") == "1985")
+    test.assert(ext("T1230", "date-and-or-time") == "T12:30")
+    test.assert(basic("T12:30", "date-and-or-time") == "T1230")
+    test.assert(basic("---22T14:00", "date-and-or-time") == "---22T1400")
+    test.assert(ext("T-2200", "date-and-or-time") == "T-22:00")
+    test.case("what is not")
+    for bad in ["", "Tab", "T", "1985x", "19851301T1200", "1985T"]
+        test.assert(ext(bad, "date-and-or-time") == "NONE")
+
+@test
+fn test_rfc_7095_section_3_5_7_timestamps() [io]
+    test.assert(ext("20130214T123000", "timestamp") == "2013-02-14T12:30:00")
+    test.assert(ext("20130214T123000Z", "timestamp") == "2013-02-14T12:30:00Z")
+    test.assert(ext("20130214T123000-0500", "timestamp") == "2013-02-14T12:30:00-05:00")
+    test.assert(ext("20130214T123000-05", "timestamp") == "2013-02-14T12:30:00-05")
+    test.assert(basic("2013-02-14T12:30:00-05:00", "timestamp") == "20130214T123000-0500")
+    test.case("a timestamp is complete")
+    for bad in ["20130214T1230", "--0214T123000", "2013T123000", "201302T123000", "20130214T-3000", "20130214"]
+        test.assert(ext(bad, "timestamp") == "NONE")
+
+@test
+fn test_utc_offsets() [io]
+    test.assert(ext("-0500", "utc-offset") == "-05:00")
+    test.assert(ext("+0530", "utc-offset") == "+05:30")
+    test.assert(ext("-05", "utc-offset") == "-05")
+    test.assert(basic("-05:00", "utc-offset") == "-0500")
+    for bad in ["Z", "", "0500", "-5", "-0560", "-2400", "x"]
+        test.assert(ext(bad, "utc-offset") == "NONE")
+
+@test
+fn test_other_kinds_are_not_converted() [io]
+    test.assert(ext("19850412", "text") == "NONE")
+    test.assert(basic("19850412", "x-custom") == "NONE")

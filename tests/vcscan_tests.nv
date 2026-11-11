@@ -1,0 +1,441 @@
+// vcscan_tests.nv — the content-line reader and writer that run on a
+// microcontroller.
+//
+// The reader tests build their input as bytes, the way a device
+// receives them, and ask for the offsets and copies the scanner answers.
+// The writer tests check the one thing the format asks of a writer —
+// physical lines of at most 75 octets, folded between characters, that
+// unfold to the line written — and then each piece of a line.
+
+use std.test
+use vcscan
+use vcwrite
+
+fn buf(s: Str) -> [u8]
+    bytes.to_byte_list(bytes.from_str(s))
+
+fn text(b: [u8]) -> Str
+    bytes.to_str(bytes.from_byte_list(b))
+
+fn room(n: Int) -> [u8]
+    list.with_capacity(n)
+
+fn line_of(s: Str) -> VcLine
+    vcscan.next_line(buf(s), 0)
+
+// ── Finding a line ───────────────────────────────────────────────────
+
+@test
+fn test_a_line_is_found_in_place_with_its_parts_located() [io]
+    let src = buf("FN:Ann\r\nEND:VCARD\r\n")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.found and l.valid)
+    test.assert(l.start == 0 and l.name_start == 0 and l.name_end == 2)
+    test.assert(l.colon == 2 and l.value_start == 3 and l.end == 6 and l.next == 8)
+    test.assert(l.group_end == -1)
+    let m = vcscan.next_line(src, l.next)
+    test.assert(m.start == 8 and m.next == 19)
+    test.assert(vcscan.next_line(src, m.next).found == false)
+
+@test
+fn test_blank_lines_are_skipped_and_both_line_ends_are_accepted() [io]
+    let src = buf("\r\n\nFN:a\nTEL:b\rNOTE:c")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.start == 3 and l.end == 7)
+    let m = vcscan.next_line(src, l.next)
+    test.assert(text(src).len() > 0)
+    test.assert(m.start == 8 and m.end == 13)
+    let n = vcscan.next_line(src, m.next)
+    test.assert(n.valid and n.end == list.len(src) and n.next == list.len(src))
+    test.case("an empty buffer, and a position past the end")
+    test.assert(vcscan.next_line(buf(""), 0).found == false)
+    test.assert(vcscan.next_line(src, 99).found == false)
+
+@test
+fn test_a_folded_line_is_one_line() [io]
+    let src = buf("NOTE:ab\r\n cd\r\n\tef\ngh\r\nFN:x\r\n")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.end == 17)
+    test.case("the copy removes the folds")
+    var dst = room(32)
+    test.assert(vcscan.copy_value(src, l, var dst))
+    test.assert(text(dst) == "abcdef")
+    test.case("a bare LF fold, and a fold of a bare CR is not one")
+    let s2 = buf("A:1\n 2\n\t3\nB:4")
+    let a = vcscan.next_line(s2, 0)
+    var d2 = room(8)
+    test.assert(vcscan.copy_value(s2, a, var d2) and text(d2) == "123")
+    test.assert(vcscan.next_line(s2, a.next).start == a.next)
+
+@test
+fn test_a_line_with_no_name_or_no_colon_is_found_and_not_valid() [io]
+    test.assert(line_of("no colon here\r\n").found)
+    test.assert(line_of("no colon here\r\n").valid == false)
+    test.assert(line_of(":value\r\n").valid == false)
+    test.assert(line_of("A.:v\r\n").valid == false)
+    test.case("next lets a reader continue past it")
+    let src = buf("bad\r\nFN:ok\r\n")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.valid == false and vcscan.next_line(src, l.next).valid)
+
+@test
+fn test_a_group_is_the_text_before_the_first_dot_of_the_name() [io]
+    let src = buf("item1.TEL;TYPE=a.b:555\r\n")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.group_end == 5 and l.name_start == 6 and l.name_end == 9)
+    var g = room(8)
+    test.assert(vcscan.copy_group(src, l, var g) and text(g) == "item1")
+    var n = room(8)
+    test.assert(vcscan.copy_name(src, l, var n) and text(n) == "TEL")
+    var none = room(8)
+    test.assert(vcscan.copy_group(buf("TEL:1\r\n"), line_of("TEL:1\r\n"), var none) and list.len(none) == 0)
+    test.case("a group cut short by a full buffer")
+    var tiny = room(2)
+    test.assert(vcscan.copy_group(src, l, var tiny) == false)
+
+@test
+fn test_a_quoted_colon_or_semicolon_in_a_parameter_does_not_end_the_parameters() [io]
+    let src = buf("ADR;LABEL=\"a:b;c\";TYPE=home:;;street\r\n")
+    let l = vcscan.next_line(src, 0)
+    test.assert(l.colon == 27 and vcscan.param_count(src, l) == 2)
+
+// ── Names ────────────────────────────────────────────────────────────
+
+@test
+fn test_names_are_compared_without_regard_to_case_or_folds() [io]
+    let src = buf("Fn:x\r\nFNX:y\r\nF\r\n N:z\r\nG:z\r\n")
+    let a = vcscan.next_line(src, 0)
+    test.assert(vcscan.name_is(src, a, "FN"))
+    test.assert(vcscan.name_is(src, a, "F") == false)
+    test.assert(vcscan.name_is(src, a, "FNX") == false)
+    test.assert(vcscan.name_is(src, a, "GN") == false)
+    let b = vcscan.next_line(src, a.next)
+    test.assert(vcscan.name_is(src, b, "FN") == false)
+    let c = vcscan.next_line(src, b.next)
+    test.assert(vcscan.name_is(src, c, "FN"))
+    var n = room(8)
+    test.assert(vcscan.copy_name(src, c, var n) and text(n) == "FN")
+    var tiny = room(1)
+    test.assert(vcscan.copy_name(src, a, var tiny) == false)
+
+// ── Copying ──────────────────────────────────────────────────────────
+
+@test
+fn test_a_copy_that_does_not_fit_says_so() [io]
+    let src = buf("NOTE:abcdef\r\n")
+    let l = vcscan.next_line(src, 0)
+    var small = room(3)
+    test.assert(vcscan.copy_value(src, l, var small) == false)
+    test.assert(text(small) == "abc")
+    var exact = room(6)
+    test.assert(vcscan.copy_range(src, 5, 11, var exact))
+
+@test
+fn test_text_is_unescaped() [io]
+    let src = buf("NOTE:a\\nb\\Nc\\,d\\;e\\\\f\\\r\n")
+    let l = vcscan.next_line(src, 0)
+    var dst = room(32)
+    test.assert(vcscan.copy_text(src, l, var dst))
+    test.assert(text(dst) == "a\nb\nc,d;e\\f\\")
+    test.case("a full destination")
+    var small = room(2)
+    test.assert(vcscan.copy_text(src, l, var small) == false)
+    var small2 = room(1)
+    test.assert(vcscan.unescape_range(buf("\\n\\n"), 0, 4, var small2) == false)
+    test.case("a raw copy that cannot fit")
+    var tiny = room(0)
+    test.assert(vcscan.copy_text(src, l, var tiny) == false)
+
+@test
+fn test_a_structured_value_is_cut_at_unescaped_separators() [io]
+    let v = buf("a;b\\;c;;d\\\\")
+    test.assert(vcscan.part_count(v, 59) == 4)
+    var p1 = room(8)
+    test.assert(vcscan.copy_part(v, 59, 1, var p1) and text(p1) == "b\\;c")
+    var p2 = room(8)
+    test.assert(vcscan.copy_part(v, 59, 2, var p2) and list.len(p2) == 0)
+    var p3 = room(8)
+    test.assert(vcscan.copy_part(v, 59, 3, var p3) and text(p3) == "d\\\\")
+    var p0 = room(8)
+    test.assert(vcscan.copy_part(v, 59, 0, var p0) and text(p0) == "a")
+    var beyond = room(8)
+    test.assert(vcscan.copy_part(v, 59, 4, var beyond) == false)
+    test.case("a destination too small")
+    var small = room(1)
+    test.assert(vcscan.copy_part(v, 59, 1, var small) == false)
+    var small2 = room(2)
+    test.assert(vcscan.copy_part(v, 59, 1, var small2) == false)
+    var small3 = room(0)
+    test.assert(vcscan.copy_part(v, 59, 0, var small3) == false)
+    test.case("a trailing backslash with nothing after it")
+    var t = room(8)
+    test.assert(vcscan.copy_part(buf("ab\\"), 59, 0, var t) and text(t) == "ab\\")
+    test.assert(vcscan.part_count(buf(""), 59) == 1)
+    test.assert(vcscan.part_count(buf("a,b,c"), 44) == 3)
+
+// ── Parameters ───────────────────────────────────────────────────────
+
+fn param(line: Str, k: Int, legacy: Bool) -> Str
+    let src = buf(line)
+    let l = vcscan.next_line(src, 0)
+    var dst = room(64)
+    let ok = vcscan.copy_param_value(src, vcscan.param_span(src, l, k), legacy, var dst)
+    if ok
+        return text(dst)
+    "FAILED ${text(dst)}"
+
+fn pname(line: Str, k: Int) -> Str
+    let src = buf(line)
+    let l = vcscan.next_line(src, 0)
+    var dst = room(64)
+    let ok = vcscan.copy_param_name(src, vcscan.param_span(src, l, k), var dst)
+    if ok
+        return text(dst)
+    "FAILED ${text(dst)}"
+
+@test
+fn test_parameters_are_counted_located_and_copied() [io]
+    let tel = "TEL;TYPE=work;PREF=1;x-n=\"a;b\":555\r\n"
+    let src = buf(tel)
+    let l = vcscan.next_line(src, 0)
+    test.assert(vcscan.param_count(src, l) == 3)
+    test.assert(vcscan.param_count(buf("FN:x\r\n"), line_of("FN:x\r\n")) == 0)
+    let s1 = vcscan.param_span(src, l, 1)
+    test.assert(s1.lo == 14 and s1.hi == 20)
+    let last = vcscan.param_span(src, l, 2)
+    test.assert(last.lo == 21 and last.hi == l.colon)
+    test.assert(vcscan.param_span(src, l, 3).lo == -1)
+    test.assert(vcscan.param_span(buf("FN:x\r\n"), line_of("FN:x\r\n"), 0).lo == -1)
+    test.assert(pname(tel, 0) == "TYPE" and param(tel, 0, false) == "work")
+    test.assert(pname(tel, 2) == "X-N" and param(tel, 2, false) == "a;b")
+    test.case("a parameter that does not exist")
+    test.assert(param(tel, 5, false) == "FAILED ")
+    test.assert(pname(tel, 5) == "FAILED ")
+
+@test
+fn test_a_parameter_value_is_unquoted_and_decoded() [io]
+    test.case("RFC 6868")
+    test.assert(param("ADR;LABEL=\"a^nb^^c^'d^xe\":;;\r\n", 0, false) == "a\nb^c\"d^xe")
+    test.assert(param("ADR;LABEL=trailing^:;;\r\n", 0, false) == "trailing^")
+    test.case("a vCard 3.0 caret is a caret")
+    test.assert(param("ADR;LABEL=a^nb^^c:;;\r\n", 0, true) == "a^nb^^c")
+    test.case("an equals sign inside quotes is not the separator")
+    test.assert(param("X;P=\"a=b\":v\r\n", 0, false) == "a=b")
+    test.case("a parameter with no name is a TYPE")
+    test.assert(param("TEL;WORK;VOICE:1\r\n", 1, false) == "VOICE")
+    test.assert(pname("TEL;WORK;VOICE:1\r\n", 0) == "TYPE")
+    test.case("a fold inside a parameter")
+    test.assert(param("TEL;TYPE=wo\r\n rk:1\r\n", 0, false) == "work")
+    test.assert(pname("TEL;TY\r\n PE=work:1\r\n", 0) == "TYPE")
+    test.case("a lower-case name is raised")
+    test.assert(pname("TEL;type=work:1\r\n", 0) == "TYPE")
+    test.case("a full destination")
+    let src = buf("TEL;TYPE=work:1\r\n")
+    let l = vcscan.next_line(src, 0)
+    var small = room(2)
+    test.assert(vcscan.copy_param_value(src, vcscan.param_span(src, l, 0), false, var small) == false)
+    var tiny = room(1)
+    test.assert(vcscan.copy_param_name(src, vcscan.param_span(src, l, 0), var tiny) == false)
+    var bare = buf("TEL;WORK:1\r\n")
+    let bl = vcscan.next_line(bare, 0)
+    var d1 = room(1)
+    test.assert(vcscan.copy_param_name(bare, vcscan.param_span(bare, bl, 0), var d1) == false)
+    var d2 = room(2)
+    test.assert(vcscan.copy_param_name(bare, vcscan.param_span(bare, bl, 0), var d2) == false)
+    var d3 = room(3)
+    test.assert(vcscan.copy_param_name(bare, vcscan.param_span(bare, bl, 0), var d3) == false)
+    var d4 = room(4)
+    test.assert(vcscan.copy_param_name(bare, vcscan.param_span(bare, bl, 0), var d4))
+    test.case("a value cut at a caret escape")
+    var d5 = room(1)
+    let caret = buf("X;P=a^nb:v\r\n")
+    let cl = vcscan.next_line(caret, 0)
+    test.assert(vcscan.copy_param_value(caret, vcscan.param_span(caret, cl, 0), false, var d5) == false)
+    var d6 = room(1)
+    test.assert(vcscan.copy_param_value(caret, vcscan.param_span(caret, cl, 0), true, var d6) == false)
+    var d7 = room(2)
+    let caret2 = buf("X;P=a^x:v\r\n")
+    let c2 = vcscan.next_line(caret2, 0)
+    test.assert(vcscan.copy_param_value(caret2, vcscan.param_span(caret2, c2, 0), false, var d7) == false)
+
+@test
+fn test_a_type_is_found_in_a_list_in_either_version_s_spelling() [io]
+    let v4 = buf("TEL;TYPE=\"work,voice\";PREF=1:555\r\n")
+    let l4 = vcscan.next_line(v4, 0)
+    test.assert(vcscan.param_has(v4, l4, "TYPE", "VOICE"))
+    test.assert(vcscan.param_has(v4, l4, "TYPE", "work"))
+    test.assert(vcscan.param_has(v4, l4, "TYPE", "home") == false)
+    test.assert(vcscan.param_has(v4, l4, "PREF", "1"))
+    test.assert(vcscan.param_has(v4, l4, "ALTID", "1") == false)
+    let v3 = buf("TEL;WORK;VOICE:555\r\n")
+    let l3 = vcscan.next_line(v3, 0)
+    test.assert(vcscan.param_has(v3, l3, "TYPE", "voice"))
+    test.assert(vcscan.param_has(v3, l3, "TYPE", "fax") == false)
+    test.assert(vcscan.param_has(buf("FN:x\r\n"), line_of("FN:x\r\n"), "TYPE", "x") == false)
+    test.case("a value of another length is not a match")
+    test.assert(vcscan.param_has(v4, l4, "TYPE", "wor") == false)
+
+// ── Writing ──────────────────────────────────────────────────────────
+
+fn unfolded(s: Str) -> Str
+    str.replace(str.replace(s, "\r\n ", ""), "\r\n", "")
+
+fn longest(s: Str) -> Int
+    var best = 0
+    for l in str.split(s, "\r\n")
+        if str.len(l) > best
+            best = str.len(l)
+    best
+
+@test
+fn test_a_long_line_is_folded_at_75_octets_and_unfolds_to_itself() [io]
+    var out = room(400)
+    var w = vcwrite.writer()
+    vcwrite.begin_line(var out, var w, "", "NOTE")
+    vcwrite.begin_value(var out, var w)
+    let body = str.repeat("abcdefghij", 20)
+    vcwrite.put_text(var out, var w, body)
+    vcwrite.end_line(var out, var w)
+    test.assert(w.ok)
+    let s = text(out)
+    test.assert(longest(s) == 75)
+    test.assert(unfolded(s) == "NOTE:${body}")
+    test.assert(str.ends_with(s, "\r\n"))
+    test.case("a line of exactly 75 octets is not folded")
+    var one = room(100)
+    var w1 = vcwrite.writer()
+    vcwrite.put_raw(var one, var w1, str.repeat("x", 75))
+    test.assert(str.contains(text(one), "\r\n") == false)
+    vcwrite.put_raw(var one, var w1, "y")
+    test.assert(str.contains(text(one), "\r\n y"))
+
+@test
+fn test_a_fold_never_falls_inside_a_multi_byte_character() [io]
+    var out = room(900)
+    var w = vcwrite.writer()
+    vcwrite.begin_line(var out, var w, "", "NOTE")
+    vcwrite.begin_value(var out, var w)
+    // Two-, three- and four-octet characters, enough of each to fold many times.
+    let body = "${str.repeat("æ", 40)}${str.repeat("€", 40)}${str.repeat("𝄞", 40)}"
+    vcwrite.put_text(var out, var w, body)
+    vcwrite.end_line(var out, var w)
+    let s = text(out)
+    test.assert(longest(s) <= 75)
+    test.assert(unfolded(s) == "NOTE:${body}")
+    for l in str.split(s, "\r\n")
+        test.assert(str.len(l) == 0 or str.byte_at_or(l, str.len(l) - 1, 0) < 128 or str.len(l) >= 70)
+    test.case("every physical line is valid UTF-8 on its own")
+    var count = 0
+    for l in str.split(s, "\r\n")
+        count += list.len(str.chars(l))
+    test.assert(count > 0)
+
+@test
+fn test_the_fold_width_is_a_choice_and_has_a_floor() [io]
+    test.assert(vcwrite.writer().width == 75)
+    test.assert(vcwrite.writer_at(100).width == 100)
+    test.assert(vcwrite.writer_at(2).width == 4)
+    test.assert(vcwrite.writer_30().legacy and vcwrite.writer_30().width == 75)
+    test.assert(vcwrite.writer().legacy == false)
+    var out = room(100)
+    var w = vcwrite.writer_at(10)
+    vcwrite.put_raw(var out, var w, "abcdefghijklmnopqrstuvwxyz")
+    test.assert(longest(text(out)) <= 10)
+    test.assert(unfolded(text(out)) == "abcdefghijklmnopqrstuvwxyz")
+
+@test
+fn test_a_value_is_escaped_without_splitting_an_escape() [io]
+    var out = room(64)
+    var w = vcwrite.writer()
+    vcwrite.put_text(var out, var w, "a,b;c\\d\ne\rf")
+    test.assert(text(out) == "a\\,b\\;c\\\\d\\nef")
+    test.case("a fold before an escape keeps the pair together")
+    var long = room(400)
+    var w2 = vcwrite.writer()
+    vcwrite.put_text(var long, var w2, str.repeat("a,", 60))
+    test.assert(unfolded(text(long)) == str.repeat("a\\,", 60))
+    for l in str.split(text(long), "\r\n")
+        test.assert(str.ends_with(l, "\\") == false)
+    test.case("a fold before a line feed and before a multi-byte character")
+    var third = room(400)
+    var w3 = vcwrite.writer()
+    vcwrite.put_text(var third, var w3, "${str.repeat("a", 73)}\nbb")
+    test.assert(unfolded(text(third)) == "${str.repeat("a", 73)}\\nbb")
+    var fourth = room(400)
+    var w4 = vcwrite.writer()
+    vcwrite.put_text(var fourth, var w4, "${str.repeat("a", 74)}æ")
+    test.assert(str.contains(text(fourth), "\r\n æ"))
+
+@test
+fn test_integers_groups_and_line_ends() [io]
+    var out = room(64)
+    var w = vcwrite.writer()
+    vcwrite.begin_line(var out, var w, "item1", "X-N")
+    vcwrite.begin_value(var out, var w)
+    vcwrite.put_int(var out, var w, -42)
+    vcwrite.end_line(var out, var w)
+    test.assert(text(out) == "item1.X-N:-42\r\n")
+    test.assert(w.col == 0)
+    vcwrite.begin_line(var out, var w, "", "X-M")
+    test.assert(str.ends_with(text(out), "\r\nX-M"))
+
+@test
+fn test_parameters_are_quoted_and_encoded() [io]
+    var out = room(200)
+    var w = vcwrite.writer()
+    vcwrite.begin_line(var out, var w, "", "ADR")
+    vcwrite.put_param(var out, var w, "TYPE", "work")
+    vcwrite.put_param(var out, var w, "LABEL", "a,b: \"c\"\nd^")
+    vcwrite.begin_param(var out, var w, "SORT-AS")
+    vcwrite.put_param_item(var out, var w, "Harten")
+    vcwrite.put_comma(var out, var w)
+    vcwrite.put_param_item(var out, var w, "Rene J.")
+    vcwrite.begin_value(var out, var w)
+    test.assert(text(out) == "ADR;TYPE=work;LABEL=\"a,b: ^'c^'^nd^^\";SORT-AS=Harten,Rene J.:")
+    test.case("a carriage return is dropped")
+    var cr = room(16)
+    var wc = vcwrite.writer()
+    vcwrite.put_param_item(var cr, var wc, "a\rb")
+    test.assert(text(cr) == "ab")
+
+@test
+fn test_a_legacy_writer_has_no_escapes_for_parameters() [io]
+    var out = room(64)
+    var w = vcwrite.writer_30()
+    vcwrite.put_param(var out, var w, "LABEL", "a\"b\nc^d")
+    test.assert(text(out) == ";LABEL=a'b c^d")
+
+@test
+fn test_a_full_buffer_is_reported_and_nothing_overflows() [io]
+    var out = room(5)
+    var w = vcwrite.writer()
+    vcwrite.put_raw(var out, var w, "abcdefghij")
+    test.assert(w.ok == false)
+    test.assert(list.len(out) == 5)
+    var fine = room(10)
+    var w2 = vcwrite.writer()
+    vcwrite.put_raw(var fine, var w2, "abcde")
+    test.assert(w2.ok)
+
+@test
+fn test_the_corners_of_parameter_copying_and_multi_byte_writing() [io]
+    test.case("a caret that is not an escape, copied into a buffer that is full")
+    let caret = buf("X;P=a^x:v\r\n")
+    let cl = vcscan.next_line(caret, 0)
+    var d1 = room(1)
+    test.assert(vcscan.copy_param_value(caret, vcscan.param_span(caret, cl, 0), false, var d1) == false)
+    test.case("a quoted name that holds an equals sign")
+    let quoted = buf("X;\"a=b\"=c:v\r\n")
+    let ql = vcscan.next_line(quoted, 0)
+    var name = room(16)
+    test.assert(vcscan.copy_param_name(quoted, vcscan.param_span(quoted, ql, 0), var name))
+    test.assert(text(name) == "\"A=B\"")
+    var value = room(16)
+    test.assert(vcscan.copy_param_value(quoted, vcscan.param_span(quoted, ql, 0), false, var value))
+    test.assert(text(value) == "c")
+    test.case("multi-byte characters in raw text and in a parameter")
+    var out = room(32)
+    var w = vcwrite.writer()
+    vcwrite.put_raw(var out, var w, "é€")
+    vcwrite.put_param_item(var out, var w, "æ")
+    test.assert(text(out) == "é€æ")

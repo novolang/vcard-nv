@@ -1,0 +1,74 @@
+// vcerror.nv — the faults a card, a typed value or a JSON document can
+// have.
+//
+// A fault stops a read, and a card with something merely unusual in it
+// does not cause one: an unknown property, a parameter nobody defined,
+// a value of a kind this package does not interpret are all kept as
+// they were read. What is refused is text the reader cannot divide into
+// content lines, cards that are not balanced, and JSON that is not
+// well formed.
+
+// Why a card, a value or a JSON document was refused.
+//
+// ```novo
+// use vcerror
+//
+// fn main() [io]
+//     println(vcerror.message(VcMalformedLine(3)))
+// ```
+pub enum VcError
+    // The line has no property name, or no colon after the name and the
+    // parameters.  `line` counts content lines from 1.
+    VcMalformedLine(line: Int)
+    // A `BEGIN:VCARD` without an `END:VCARD`, the reverse, one inside
+    // another, or a property outside any card.
+    VcUnbalanced(why: Str)
+    // A value cannot be read as the type its property or its `VALUE`
+    // parameter names.
+    VcBadValue(property: Str, kind: Str, text: Str)
+    // The JSON text is not well formed; `at` is the byte offset.
+    VcBadJson(at: Int, why: Str)
+    // The JSON is well formed and is not a jCard.
+    VcBadJcard(why: Str)
+
+impl Error for VcError
+    // The refusal as one sentence.
+    fn message(self) -> Str
+        message(self)
+
+// The fault as a sentence, without a full stop.
+//
+// ```novo
+// use vcerror
+//
+// fn main() [io]
+//     println(vcerror.message(VcBadJson(7, "a comma is missing")))
+// ```
+pub fn message(e: VcError) -> Str []
+    match e
+        VcMalformedLine(line)            =>
+            "content line ${line} has no property name or no colon"
+        VcUnbalanced(why)                =>
+            "the cards are not balanced: ${why}"
+        VcBadValue(property, kind, text) =>
+            "${property} does not hold a ${kind}: `${text}`"
+        VcBadJson(at, why)               =>
+            "the JSON is not well formed at byte ${at}: ${why}"
+        VcBadJcard(why)                  =>
+            "the JSON is not a jCard: ${why}"
+
+// A short stable identifier for the fault.
+//
+// ```novo
+// use vcerror
+//
+// fn main() [io]
+//     println(vcerror.code(VcBadJcard("x")))     // bad-jcard
+// ```
+pub fn code(e: VcError) -> Str []
+    match e
+        VcMalformedLine(_)  => "malformed-line"
+        VcUnbalanced(_)     => "unbalanced"
+        VcBadValue(_, _, _) => "bad-value"
+        VcBadJson(_, _)     => "bad-json"
+        VcBadJcard(_)       => "bad-jcard"
