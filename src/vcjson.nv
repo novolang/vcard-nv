@@ -162,12 +162,9 @@ fn read_string(var p: Parser) -> Str
             p.pos += 1
     str.join(parts, "")
 
-fn is_digit(b: Int) -> Bool
-    b >= '0' and b <= '9'
-
 fn digits(var p: Parser) -> Int
     var n = 0
-    while is_digit(peek(p))
+    while ascii.is_digit(peek(p))
         p.pos += 1
         n += 1
     n
@@ -222,7 +219,7 @@ fn read_value(var p: Parser, name: Str, depth: Int) -> Int
         return literal(var p, "false", JSON_BOOL, "false", name)
     if b == 'n'
         return literal(var p, "null", JSON_NULL, "", name)
-    if b == '-' or is_digit(b)
+    if b == '-' or ascii.is_digit(b)
         let n = read_number(var p)
         if p.err >= 0
             return -1
