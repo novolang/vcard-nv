@@ -1,7 +1,7 @@
 [package]
 name        = "vcard-nv"
 license     = "Apache-2.0"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "vCard 4.0 (RFC 6350) and 3.0 (RFC 2426) content lines read from bytes the caller holds and written into a buffer the caller sizes, on a microcontroller as well as a host; the properties as structured and typed values, the parameter encoding of RFC 6868, and the JSON form of RFC 7095."
 
 # `license` sits immediately after the name, before any value that could
@@ -32,7 +32,7 @@ category    = "data"
 tags        = ["vcard", "contacts", "rfc6350", "rfc2426", "rfc6868", "rfc7095", "jcard", "embedded", "no-alloc", "addressbook"]
 repository  = "https://github.com/novolang/vcard-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.26.3"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

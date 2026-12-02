@@ -5,6 +5,13 @@ All notable changes to vcard-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-12-02
+
+### Changed
+
+- `vcjson` reads the four digits of a `\u` escape with `ascii.hex_value` and writes the `\u00XX` escape of a control byte with `ascii.hex_digit`, in place of an if chain and two slices of a digit string, 6 lines.  The text read and written is the same.  The device probe is 24,076 B before and after.
+- The `novo` floor is `>= 0.26.10`.
+
 ## 0.1.1 — 2026-11-29
 
 ### Changed

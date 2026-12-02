@@ -88,13 +88,7 @@ fn hex4(var p: Parser) -> Int
     var v = 0
     for _ in 0..4
         let b = peek(p)
-        var d = -1
-        if b >= '0' and b <= '9'
-            d = b - '0'
-        elif b >= 'a' and b <= 'f'
-            d = b - 'a' + 10
-        elif b >= 'A' and b <= 'F'
-            d = b - 'A' + 10
+        let d = ascii.hex_value(b)
         if d < 0
             return fail(var p, "\\u needs four hexadecimal digits")
         v = v * 16 + d
@@ -426,7 +420,7 @@ pub fn quote(s: Str) -> Str []
             list.push(parts, "\\f")
         elif b < 32
             list.push(parts,
-                "\\u00${str.slice("0123456789abcdef", b / 16, b / 16 + 1)}${str.slice("0123456789abcdef", b % 16, b % 16 + 1)}")
+                "\\u00${str.from_byte(ascii.hex_digit(b / 16, false))}${str.from_byte(ascii.hex_digit(b, false))}")
         else
             list.push(parts, str.from_byte(b))
     list.push(parts, "\"")
